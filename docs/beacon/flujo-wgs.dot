@@ -1,0 +1,50 @@
+// Regenerar desde docs/beacon con dot -Tsvg flujo-wgs.dot -o flujo-wgs.svg
+digraph WGS {
+    graph [bgcolor="#F8FAFC", pad=0.28, splines=polyline, outputorder=edgesfirst, nodesep=0.36, ranksep=0.36]
+    node [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=13,
+          fontcolor="#0F172A", color="#C6D3E0", fillcolor="#FFFFFF",
+          margin="0.18,0.11", width=2.65, height=0.68, penwidth=1.1]
+    edge [color="#49627B", penwidth=1.35, arrowsize=0.68]
+
+    gvcf [label=<<B>gVCF indexados</B><BR/><FONT POINT-SIZE="11">Un archivo por muestra</FONT>>,
+          fillcolor="#E8F0FB", color="#93ACCC"]
+    fasta [label=<<B>FASTA + FAI</B><BR/><FONT POINT-SIZE="11">Referencia de la cohorte</FONT>>,
+           fillcolor="#E8F0FB", color="#93ACCC"]
+    bed [label=<<B>BED de intervalos</B><BR/><FONT POINT-SIZE="11">Tamaños a partir del FAI</FONT>>,
+         fillcolor="#E8F0FB", color="#93ACCC"]
+    samples [label=<<B>samples.tsv</B><BR/><FONT POINT-SIZE="11">Metadatos de la cohorte</FONT>>,
+             fillcolor="#E8F0FB", color="#93ACCC"]
+
+    extract [label=<<B>Extraer por intervalo</B><BR/><FONT POINT-SIZE="11">Todas las muestras, con margen</FONT>>]
+    joint [label=<<B>GLnexus</B><BR/><FONT POINT-SIZE="11">VCF conjunto con margen</FONT>>]
+    pgx [label=<<B>PGx</B><BR/><FONT POINT-SIZE="11">Normalización con FASTA, recorte,<BR/>frecuencias y control de calidad</FONT>>]
+    pass [label=<<B>sites.pass</B><BR/><FONT POINT-SIZE="11">Sitios que pasan el QC</FONT>>,
+          fillcolor="#E1F5EF", color="#76AA9C"]
+    annotator [label=<<B>SnpEff</B><BR/><FONT POINT-SIZE="11">Añade INFO/ANN al VCF del intervalo</FONT>>,
+               fillcolor="#E1F5EF", color="#76AA9C"]
+    concat [label=<<B>Concatenar en orden BED</B><BR/><FONT POINT-SIZE="11">Indexar y verificar el recuento</FONT>>]
+    release [label=<<B>VCF único anotado + CSI</B><BR/><FONT POINT-SIZE="11">Sitios PASS de la cohorte para Beacon</FONT>>,
+             fillcolor="#155B51", color="#155B51", fontcolor="#FFFFFF"]
+
+    core [label=<<B>core.vcf.gz</B><BR/><FONT POINT-SIZE="11">Genotipos conjuntos de GLnexus</FONT>>,
+          fillcolor="#EEF2F6"]
+    full [label=<<B>full_sample_data</B><BR/><FONT POINT-SIZE="11">Genotipos y QC de PGx</FONT>>,
+          fillcolor="#EEF2F6"]
+    all [label=<<B>sites.all</B><BR/><FONT POINT-SIZE="11">Todos los sitios de PGx</FONT>>,
+         fillcolor="#EEF2F6"]
+
+    { rank=same; fasta; gvcf }
+    { rank=same; bed; extract }
+    { rank=same; joint; core }
+    { rank=same; samples; pgx; full }
+    { rank=same; pass; all }
+    bed -> samples [style=invis, weight=2]
+    full -> all [style=invis, weight=2]
+    fasta -> bed
+    bed -> extract
+    gvcf -> extract -> joint -> pgx -> pass -> annotator -> concat -> release [color="#237568", penwidth=2, weight=8]
+    samples -> pgx
+    joint -> core
+    pgx -> full
+    pgx -> all
+}

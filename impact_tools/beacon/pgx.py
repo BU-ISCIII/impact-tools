@@ -644,10 +644,7 @@ def create_workspace(
     (ws / "results").mkdir(parents=True, exist_ok=True)
     (ws / "results" / "pgx").mkdir(exist_ok=True)
     (ws / "logs").mkdir(exist_ok=True)
-    config.execution_script_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    (ws / ("slurm" if config.executor == "hpc" else "run")).mkdir(exist_ok=True)
     (ws / "resources").mkdir(exist_ok=True)
 
     # Install bundled workflow files into workspace
