@@ -1474,6 +1474,9 @@ def apply_variants_to_remote(
             count,
         )
 
+    if vcf_count == 0:
+        raise RuntimeError("None of the selected VCF files has variants; nothing to ingest.")
+
     run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     staging_id = f"{config.dataset_id}_staging_{run_id}"
     old_id = f"{config.dataset_id}_old_{run_id}"
@@ -1546,6 +1549,10 @@ def apply_variants_to_remote(
                 len(vcf_files),
                 local_vcf.name,
             )
+
+            if vcf_counts[local_vcf] == 0:
+                LOGGER.warning("Skipping %s: the VCF has no variants.", local_vcf.name)
+                continue
 
             ritools_result = ritools.run_genomic_variations_vcf(
                 mongo=deployment.mongo,
