@@ -465,6 +465,10 @@ The command first checks genome builds of all input VCFs. If all are already GRC
 
 ## PGx
 
+For genome-wide processing, see [WGS cohort preprocessing on Slurm](wgs.md).
+For completed PGx PASS chunks, see [SnpEff annotation and concatenation on Slurm](annotated-sites.md).
+For a Spanish walkthrough of inputs and outputs, see [Flujo de archivos WGS](LEAME.md).
+
 Runs the pgx_pilot AF/QC pipeline over a cohort of DRAGEN gVCF files. It performs joint genotyping with GLnexus, validates the resulting multi-sample VCF, and executes the Snakemake AF/QC (and optional PyPGx) workflows inside a container.
 
 With `--executor local` the pipeline runs directly via Docker (the pgx_pilot image defaults to `ghcr.io/genome-of-europe/pgx_pilot:latest`). With `--executor hpc` an `sbatch` script is generated for SLURM using Singularity; submit it manually (or with `--dry-run` it is only written, not submitted).

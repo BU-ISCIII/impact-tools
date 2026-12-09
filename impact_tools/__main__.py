@@ -15,10 +15,12 @@ from rich.traceback import install as install_rich_traceback
 
 from impact_tools import __version__
 
+from impact_tools.beacon import annotate_sites as beacon_annotate_sites
 from impact_tools.beacon import ingest as beacon_ingest
 from impact_tools.beacon import liftover as beacon_liftover
 from impact_tools.beacon import metadata as beacon_metadata
 from impact_tools.beacon import pgx as beacon_pgx
+from impact_tools.beacon import wgs as beacon_wgs
 from impact_tools.beacon.config import build_beacon_deployment_config
 
 from impact_tools.config import (
@@ -1496,6 +1498,10 @@ def liftover_cmd(
             beacon_liftover.cleanup_intermediates(
                 base_dir / "liftover", sample_ids
             )
+
+beacon.add_command(beacon_annotate_sites.cli)
+beacon.add_command(beacon_wgs.cli)
+
 
 @beacon.command("pgx")
 @click.option(
