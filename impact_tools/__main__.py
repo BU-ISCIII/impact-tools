@@ -16,6 +16,7 @@ from rich.traceback import install as install_rich_traceback
 from impact_tools import __version__
 
 from impact_tools.beacon import annotate_sites as beacon_annotate_sites
+from impact_tools.beacon import glnexus as beacon_glnexus
 from impact_tools.beacon import ingest as beacon_ingest
 from impact_tools.beacon import liftover as beacon_liftover
 from impact_tools.beacon import metadata as beacon_metadata
@@ -1501,6 +1502,109 @@ def liftover_cmd(
 
 beacon.add_command(beacon_annotate_sites.cli)
 beacon.add_command(beacon_wgs.cli)
+
+
+@beacon.command("glnexus")
+@click.option(
+    "-i", "--input", "input_path",
+    type=click.Path(path_type=Path, exists=True),
+    required=True,
+    help="Folder with <sample>.hard-filtered.gvcf.gz (+ .tbi), or a single gVCF.",
+)
+@click.option(
+    "--samples", "samples_file",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    default=None,
+    help="Text file with one sample ID per line: genotype only these gVCFs of --input.",
+)
+@click.option(
+    "--ref-fasta",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Reference FASTA the gVCFs were called against (its .fai defines the chunks).",
+)
+@click.option(
+    "--chromosomes",
+    default=None,
+    help="Comma-separated chromosomes or ranges, e.g. 'chr1-chr22,chrX,chrY' "
+         "(default), 'chr20-chr22' or 'chr17,chrX'.",
+)
+@click.option("--chunk-mb", type=click.IntRange(min=1), default=None, help="Chunk size in Mb.")
+@click.option("--padding", type=click.IntRange(min=0), default=None, help="bp genotyped on each side of a chunk.")
+@click.option(
+    "-o", "--output-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="ANALYSIS folder where <DATE>_ANALYSIS01_GLNEXUS is created. Default: current folder.",
+)
+@click.option(
+    "--tmp-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="Shared folder for the per-chunk work. Default: <output-dir>/../TMP (service TMP).",
+)
+@click.option("--glnexus-image", type=click.Path(path_type=Path, dir_okay=False), default=None)
+@click.option("--bcftools-image", type=click.Path(path_type=Path, dir_okay=False), default=None)
+@click.option(
+    "--glnexus-config",
+    default=None,
+    help="GLnexus YAML or preset name. Default: bundled goe_dragen_unfiltered_allfields.yml.",
+)
+@click.pass_context
+def beacon_glnexus_cmd(
+    ctx: click.Context,
+    input_path: Path,
+    samples_file: Path | None,
+    ref_fasta: Path | None,
+    chromosomes: str | None,
+    chunk_mb: int | None,
+    padding: int | None,
+    output_dir: Path | None,
+    tmp_dir: Path | None,
+    glnexus_image: Path | None,
+    bcftools_image: Path | None,
+    glnexus_config: str | None,
+) -> None:
+    """Prepare chunked GLnexus joint genotyping on Slurm (writes the analysis folder, submits nothing)."""
+    configure_module_logging(ctx, "beacon_glnexus")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.glnexus", {}) or {}
+
+    def pick(cli_value, key):
+        return cli_value if cli_value is not None else conf.get(key)
+
+    output_dir = (output_dir or Path.cwd()).expanduser().resolve()
+    values = {
+        "glnexus_image": pick(glnexus_image, "glnexus_image"),
+        "bcftools_image": pick(bcftools_image, "bcftools_image"),
+        "glnexus_config": pick(glnexus_config, "glnexus_config"),
+        "tmp_dir": pick(tmp_dir, "tmp_dir") or output_dir.parent / "TMP",
+        "partition": conf.get("partition"),
+        "time": conf.get("time"),
+        "cpus": conf.get("cpus"),
+        "mem_gb": conf.get("mem_gb"),
+        "glnexus_mem_gb": conf.get("glnexus_mem_gb"),
+        "max_parallel": conf.get("max_parallel"),
+        "gb_per_mb_per_sample": conf.get("gb_per_mb_per_sample"),
+        "module_load": conf.get("module_load"),
+    }
+    ref = pick(ref_fasta, "ref_fasta")
+    try:
+        if ref is None:
+            raise beacon_glnexus.GlnexusError(
+                "Missing --ref-fasta (or beacon.glnexus.ref_fasta in the configuration)"
+            )
+        beacon_glnexus.prepare_analysis(
+            input_path=input_path.expanduser().resolve(),
+            samples_file=samples_file,
+            ref_fasta=Path(ref).expanduser().resolve(),
+            chromosomes=pick(chromosomes, "chromosomes"),
+            chunk_mb=int(pick(chunk_mb, "chunk_mb")),
+            padding=int(pick(padding, "padding")),
+            output_dir=output_dir,
+            settings=beacon_glnexus.settings_from_values(values),
+        )
+    except (beacon_glnexus.GlnexusError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @beacon.command("pgx")

@@ -77,6 +77,24 @@
       "timeout_seconds": 30,
       "verify_tls": false
     },
+    "glnexus": {
+      "ref_fasta": null,
+      "glnexus_image": null,
+      "bcftools_image": null,
+      "glnexus_config": null,
+      "tmp_dir": null,
+      "module_load": null,
+      "chromosomes": "chr1-chr22,chrX,chrY",
+      "chunk_mb": 10,
+      "padding": 5000,
+      "partition": "short_idx",
+      "time": "12:00:00",
+      "cpus": 10,
+      "mem_gb": 120,
+      "glnexus_mem_gb": 110,
+      "max_parallel": 30,
+      "gb_per_mb_per_sample": 0.003
+    },
     "pgx": {
       "executor": "local",
       "output_dir": null,

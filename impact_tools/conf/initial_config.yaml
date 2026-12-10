@@ -23,6 +23,7 @@ logs:
     ega_encrypt_slurm: /impact_data/logs/impact-tools/ega/encrypt-slurm
     ega_encrypt_upload: /impact_data/logs/impact-tools/ega/encrypt-upload
     beacon_liftover: /impact_data/logs/impact-tools/beacon/liftover
+    beacon_glnexus: /impact_data/logs/impact-tools/beacon/glnexus
     beacon_pgx: /impact_data/logs/impact-tools/beacon/pgx
     beacon_ingest_dataset: /impact_data/logs/impact-tools/beacon/ingest-dataset
     beacon_ingest_variants: /impact_data/logs/impact-tools/beacon/ingest-variants
@@ -195,6 +196,33 @@ beacon:
     base_url: http://beaconaf-isciiiciber.isciiides.es:8443
     timeout_seconds: 30
     verify_tls: false
+
+  glnexus:
+    # `impact-tools beacon glnexus`: chunked GLnexus joint genotyping on Slurm.
+    # Reference FASTA the gVCFs were called against; its .fai defines the chunks.
+    ref_fasta: null
+    # Singularity images (required).
+    glnexus_image: null
+    bcftools_image: null
+    # GLnexus YAML or preset name. null = bundled goe_dragen_unfiltered_allfields.yml.
+    glnexus_config: null
+    # Shared folder for the per-chunk work. null = <output-dir>/../TMP (service TMP).
+    tmp_dir: null
+    # Module loaded at the start of each task, e.g. singularity/3.7.1. null = none.
+    module_load: null
+    chromosomes: chr1-chr22,chrX,chrY
+    chunk_mb: 10
+    padding: 5000
+    # Slurm resources per chunk task. Defaults measured with 833 samples:
+    # GLnexus MaxRSS 105-115 GB; glnexus_mem_gb must stay below mem_gb.
+    partition: short_idx
+    time: "12:00:00"
+    cpus: 10
+    mem_gb: 120
+    glnexus_mem_gb: 110
+    max_parallel: 30
+    # TMP per Mb of region and sample (2.5 GB/Mb measured with 833 samples).
+    gb_per_mb_per_sample: 0.003
 
   pgx:
     # Execution backend for `impact-tools beacon pgx`.
