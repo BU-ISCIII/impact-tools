@@ -1,0 +1,3 @@
+# lablog_annotation (impact-tools {{VERSION}} beacon annotate-sites)
+# Dated annotation folder; then run bash lablog inside it.
+mv ANALYSIS03_ANNOTATION "$(date '+%Y%m%d')_ANALYSIS03_ANNOTATION"

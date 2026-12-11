@@ -1,0 +1,12 @@
+# lablog (impact-tools {{VERSION}} beacon glnexus)
+# Run inside the dated ANALYSIS01_GLNEXUS folder: writes chunks.bed and the Slurm scripts
+# (glnexus.sbatch, _01_glnexus.sh, _02_status_glnexus.sh). Then: bash _01_glnexus.sh
+# Tool paths and Slurm resources: ../../DOC/impact_tools_beacon.json (edit before running).
+# Needs impact-tools: micromamba activate {{ENV}}
+impact-tools --config-file ../../DOC/impact_tools_beacon.json beacon glnexus scripts \
+    --input {{INPUT}} \
+    --samples ../samples_id.txt \
+    --ref-fasta {{REF_FASTA}} \
+    --chromosomes {{CHROMOSOMES}} \
+    --chunk-mb {{CHUNK_MB}} \
+    --padding {{PADDING}}

@@ -1,0 +1,3 @@
+# lablog_pgx (impact-tools {{VERSION}} beacon pgx)
+# Dated PGx analysis folder; then run bash lablog inside it.
+mv ANALYSIS02_PGX "$(date '+%Y%m%d')_ANALYSIS02_PGX"

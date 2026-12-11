@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -1501,88 +1503,302 @@ def liftover_cmd(
                 base_dir / "liftover", sample_ids
             )
 
-@beacon.command("annotate-sites")
-@click.option(
-    "-i", "--input", "input_path",
-    type=click.Path(path_type=Path, exists=True),
-    required=True,
-    help="beacon pgx analysis folder, a folder with sites-only *.vcf.gz (+ index), "
-         "or a single sites-only VCF.",
-)
-@click.option(
-    "--kind", type=click.Choice(beacon_annotate_sites.KINDS), default="sites.pass",
-    show_default=True, help="Which PGx output to annotate (beacon pgx input only).",
-)
-@click.option("--concat", is_flag=True,
-              help="Also join the annotated chunks into one VCF (the Beacon can ingest the chunks).")
-@click.option(
-    "-o", "--output-dir",
+SERVICE_CONFIG = "impact_tools_beacon.json"
+
+
+def _write_service_config(service_dir: Path, configuration: dict, sections: tuple[str, ...]) -> None:
+    """DOC/impact_tools_beacon.json: tool paths and Slurm resources read by the lablogs.
+
+    Written from the effective configuration; an existing file is kept and only
+    the missing sections are added, so edits made there are never overwritten.
+    """
+    path = service_dir.resolve() / "DOC" / SERVICE_CONFIG
+    current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    beacon_current = current.setdefault("beacon", {})
+    beacon_config = get_config_value(configuration, "beacon", {}) or {}
+    added = [name for name in sections if name not in beacon_current]
+    for name in added:
+        beacon_current[name] = beacon_config.get(name, {})
+    if added:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(current, indent=2, default=str) + "\n", encoding="utf-8")
+        log.info("Settings read by the lablogs (%s): %s", ", ".join(added), path)
+    else:
+        log.info("Kept %s (the lablogs read it)", path)
+
+
+def _pick(conf: dict, cli_value, key: str):
+    return cli_value if cli_value is not None else conf.get(key)
+
+
+_SERVICE_OPTION = click.option(
+    "-o", "--output-dir", "service_dir",
     type=click.Path(path_type=Path, file_okay=False),
     default=None,
-    help="ANALYSIS folder where <DATE>_ANALYSIS03_ANNOTATION is created. Default: current folder.",
+    help="Service folder where ANALYSIS, DOC, RESULTS and TMP are laid out. Default: current folder.",
 )
-@click.option("--snpeff-env", type=click.Path(path_type=Path, file_okay=False), default=None,
-              help="micromamba environment with snpEff.")
-@click.option("--snpeff-data", type=click.Path(path_type=Path, file_okay=False), default=None,
-              help="SnpEff data folder (-dataDir) with the genome database.")
-@click.option("--genome", default=None, help="SnpEff genome database, e.g. GRCh38.p14.")
-@click.option("--bcftools-image", type=click.Path(path_type=Path, dir_okay=False), default=None)
+
+
+# --- beacon glnexus -----------------------------------------------------------
+
+
+@beacon.group("glnexus")
+def beacon_glnexus_group() -> None:
+    """Chunked GLnexus joint genotyping on Slurm (BU-ISCIII lablogs)."""
+
+
+def _glnexus_inputs(function):
+    for option in reversed([
+        click.option("-i", "--input", "input_path", type=click.Path(path_type=Path, exists=True),
+                     required=True,
+                     help="Folder with <sample>.hard-filtered.gvcf.gz (+ .tbi), or a single gVCF."),
+        click.option("--samples", "samples_file",
+                     type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
+                     help="Text file with one sample ID per line: genotype only these gVCFs."),
+        click.option("--ref-fasta", type=click.Path(path_type=Path, dir_okay=False), default=None,
+                     help="Reference the gVCFs were called against (its .fai defines the chunks)."),
+        click.option("--chromosomes", default=None,
+                     help="Comma-separated chromosomes or ranges, e.g. 'chr1-chr22,chrX,chrY' "
+                          "(default), 'chr20-chr22' or 'chr17,chrX'."),
+        click.option("--chunk-mb", type=click.IntRange(min=1), default=None, help="Chunk size in Mb."),
+        click.option("--padding", type=click.IntRange(min=0), default=None,
+                     help="bp genotyped on each side of a chunk."),
+    ]):
+        function = option(function)
+    return function
+
+
+@beacon_glnexus_group.command("prepare")
+@_glnexus_inputs
+@_SERVICE_OPTION
 @click.pass_context
-def annotate_sites_cmd(
-    ctx: click.Context,
-    input_path: Path,
-    kind: str,
-    concat: bool,
-    output_dir: Path | None,
-    snpeff_env: Path | None,
-    snpeff_data: Path | None,
-    genome: str | None,
-    bcftools_image: Path | None,
-) -> None:
-    """Prepare the SnpEff annotation of sites-only VCFs on Slurm (writes the analysis folder, submits nothing)."""
+def beacon_glnexus_prepare_cmd(ctx, input_path, samples_file, ref_fasta, chromosomes,
+                               chunk_mb, padding, service_dir) -> None:
+    """Lay out the service with the GLnexus lablogs (ANALYSIS/lablog_glnexus)."""
+    configure_module_logging(ctx, "beacon_glnexus")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.glnexus", {}) or {}
+    service_dir = (service_dir or Path.cwd()).expanduser().resolve()
+    try:
+        ref = _pick(conf, ref_fasta, "ref_fasta")
+        if ref is None:
+            raise beacon_glnexus.GlnexusError("Missing --ref-fasta (or beacon.glnexus.ref_fasta)")
+        beacon_glnexus.setup_service(
+            service_dir=service_dir,
+            input_path=input_path.expanduser().resolve(),
+            samples_file=samples_file,
+            ref_fasta=Path(ref).expanduser(),
+            chromosomes=_pick(conf, chromosomes, "chromosomes"),
+            chunk_mb=int(_pick(conf, chunk_mb, "chunk_mb")),
+            padding=int(_pick(conf, padding, "padding")),
+        )
+        _write_service_config(service_dir, ctx.obj["configuration"], ("glnexus",))
+    except (beacon_glnexus.GlnexusError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    log.info("Next: cd %s && bash lablog_glnexus", service_dir / "ANALYSIS")
+
+
+@beacon_glnexus_group.command("scripts")
+@_glnexus_inputs
+@click.pass_context
+def beacon_glnexus_scripts_cmd(ctx, input_path, samples_file, ref_fasta, chromosomes,
+                               chunk_mb, padding) -> None:
+    """Write chunks.bed and the Slurm scripts in the current dated folder (run by its lablog)."""
+    configure_module_logging(ctx, "beacon_glnexus")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.glnexus", {}) or {}
+    analysis_dir = Path.cwd().resolve()
+    try:
+        ref = _pick(conf, ref_fasta, "ref_fasta")
+        if ref is None:
+            raise beacon_glnexus.GlnexusError("Missing --ref-fasta (or beacon.glnexus.ref_fasta)")
+        beacon_glnexus.write_scripts(
+            analysis_dir=analysis_dir,
+            input_path=input_path.expanduser().resolve(),
+            samples_file=samples_file,
+            ref_fasta=Path(ref).expanduser().resolve(),
+            chromosomes=_pick(conf, chromosomes, "chromosomes"),
+            chunk_mb=int(_pick(conf, chunk_mb, "chunk_mb")),
+            padding=int(_pick(conf, padding, "padding")),
+            settings=beacon_glnexus.settings_from_values(
+                {**conf, "tmp_dir": conf.get("tmp_dir") or analysis_dir.parent.parent / "TMP"}
+            ),
+        )
+    except (beacon_glnexus.GlnexusError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+# --- beacon pgx -----------------------------------------------------------------
+
+
+@beacon.group("pgx")
+def beacon_pgx_group() -> None:
+    """pgx_pilot v0.2.2 AF/QC and PyPGx workflows on Slurm (BU-ISCIII lablogs)."""
+
+
+def _pgx_inputs(input_required: bool):
+    def decorate(function):
+        for option in reversed([
+            click.option("-i", "--input", "input_path", type=click.Path(path_type=Path, exists=True),
+                         required=input_required,
+                         help="beacon glnexus analysis folder, a folder with *.vcf.gz (+ index), "
+                              "or a single joint VCF."),
+            click.option("--samples-tsv", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+                         required=True,
+                         help="sample_id <TAB> sex (M/F) <TAB> country_code, header optional. "
+                              "May list fewer samples than the VCF: the rest are removed."),
+            click.option("--ref-fasta", type=click.Path(path_type=Path, dir_okay=False), default=None,
+                         help="Reference the gVCFs were called against (bcftools norm --check-ref)."),
+            click.option("--prefix", default="pgx", show_default=True,
+                         help="Prefix of the AF/QC outputs: <prefix>_<chunk>.sites.pass.vcf.gz."),
+            click.option("--no-af", is_flag=True, help="Do not run the AF/QC workflow (Snakefile)."),
+            click.option("--no-pypgx", is_flag=True,
+                         help="Do not run the PyPGx workflow (Snakefile.pypgx)."),
+        ]):
+            function = option(function)
+        return function
+    return decorate
+
+
+@beacon_pgx_group.command("prepare")
+@_pgx_inputs(input_required=True)
+@_SERVICE_OPTION
+@click.pass_context
+def beacon_pgx_prepare_cmd(ctx, input_path, samples_tsv, ref_fasta, prefix, no_af, no_pypgx,
+                           service_dir) -> None:
+    """Lay out the service with the PGx lablogs (ANALYSIS/lablog_pgx)."""
+    configure_module_logging(ctx, "beacon_pgx")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.pgx", {}) or {}
+    service_dir = (service_dir or Path.cwd()).expanduser().resolve()
+    ref = _pick(conf, ref_fasta, "ref_fasta")
+    try:
+        beacon_pgx.setup_service(
+            service_dir=service_dir,
+            input_path=input_path.expanduser().resolve(),
+            samples_tsv=samples_tsv.expanduser().resolve(),
+            ref_fasta=Path(ref).expanduser() if ref else None,
+            prefix=prefix,
+            run_af=not no_af,
+            run_pypgx=not no_pypgx,
+        )
+        _write_service_config(service_dir, ctx.obj["configuration"], ("pgx",))
+    except (beacon_pgx.PgxError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    log.info("Next: cd %s && bash lablog_pgx", service_dir / "ANALYSIS")
+
+
+@beacon_pgx_group.command("scripts")
+@_pgx_inputs(input_required=True)
+@click.pass_context
+def beacon_pgx_scripts_cmd(ctx, input_path, samples_tsv, ref_fasta, prefix, no_af,
+                           no_pypgx) -> None:
+    """Write the pgx_pilot work folders and Slurm scripts in the current dated folder (run by its lablog)."""
+    configure_module_logging(ctx, "beacon_pgx")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.pgx", {}) or {}
+    ref = _pick(conf, ref_fasta, "ref_fasta")
+    try:
+        if ref is None and not no_af:
+            raise beacon_pgx.PgxError("Missing --ref-fasta (or beacon.pgx.ref_fasta)")
+        beacon_pgx.write_scripts(
+            analysis_dir=Path.cwd(),
+            input_path=input_path.expanduser().absolute(),
+            samples_tsv=samples_tsv.expanduser().resolve(),
+            ref_fasta=Path(ref or "").expanduser(),
+            prefix=prefix,
+            run_af=not no_af,
+            run_pypgx=not no_pypgx,
+            settings=beacon_pgx.settings_from_values(conf),
+        )
+    except (beacon_pgx.PgxError, OSError, subprocess.CalledProcessError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@beacon_pgx_group.command("report")
+@click.argument("analysis_dir", type=click.Path(path_type=Path, exists=True, file_okay=False))
+def beacon_pgx_report_cmd(analysis_dir: Path) -> None:
+    """Refresh pgx_metrics.json and pgx_report.html of a dated PGx folder."""
+    try:
+        report = beacon_pgx.write_report(analysis_dir.expanduser().resolve())
+    except (beacon_pgx.PgxError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    log.info("HTML report: %s", report)
+
+
+# --- beacon annotate-sites --------------------------------------------------------
+
+
+@beacon.group("annotate-sites")
+def beacon_annotate_group() -> None:
+    """SnpEff annotation of sites-only VCFs on Slurm (BU-ISCIII lablogs)."""
+
+
+def _annotate_inputs(function):
+    for option in reversed([
+        click.option("-i", "--input", "input_path", type=click.Path(path_type=Path, exists=True),
+                     required=True,
+                     help="beacon pgx analysis folder, a folder with sites-only *.vcf.gz "
+                          "(+ index), or a single sites-only VCF."),
+        click.option("--kind", type=click.Choice(beacon_annotate_sites.KINDS),
+                     default="sites.pass", show_default=True,
+                     help="Which PGx output to annotate (beacon pgx input only)."),
+        click.option("--concat", is_flag=True,
+                     help="Also join the annotated chunks into one VCF (the Beacon can ingest the chunks)."),
+    ]):
+        function = option(function)
+    return function
+
+
+@beacon_annotate_group.command("prepare")
+@_annotate_inputs
+@_SERVICE_OPTION
+@click.pass_context
+def beacon_annotate_prepare_cmd(ctx, input_path, kind, concat, service_dir) -> None:
+    """Lay out the service with the annotation lablogs (ANALYSIS/lablog_annotation)."""
+    configure_module_logging(ctx, "beacon_annotate_sites")
+    service_dir = (service_dir or Path.cwd()).expanduser().resolve()
+    try:
+        beacon_annotate_sites.setup_service(
+            service_dir=service_dir, input_path=input_path.expanduser().resolve(),
+            kind=kind, concat=concat,
+        )
+        _write_service_config(service_dir, ctx.obj["configuration"], ("annotate",))
+    except (beacon_annotate_sites.AnnotateError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    log.info("Next: cd %s && bash lablog_annotation", service_dir / "ANALYSIS")
+
+
+@beacon_annotate_group.command("scripts")
+@_annotate_inputs
+@click.pass_context
+def beacon_annotate_scripts_cmd(ctx, input_path, kind, concat) -> None:
+    """Write chunks.tsv and the Slurm scripts in the current dated folder (run by its lablog)."""
     configure_module_logging(ctx, "beacon_annotate_sites")
     conf = get_config_value(ctx.obj["configuration"], "beacon.annotate", {}) or {}
-
-    def pick(cli_value, key):
-        return cli_value if cli_value is not None else conf.get(key)
-
-    values = {
-        **conf,
-        "snpeff_env": pick(snpeff_env, "snpeff_env"),
-        "snpeff_data": pick(snpeff_data, "snpeff_data"),
-        "genome": pick(genome, "genome"),
-        "bcftools_image": pick(bcftools_image, "bcftools_image"),
-    }
     try:
-        beacon_annotate_sites.prepare_analysis(
+        beacon_annotate_sites.write_scripts(
+            analysis_dir=Path.cwd(),
             input_path=input_path.expanduser().absolute(),
             kind=kind,
             concat=concat,
-            output_dir=(output_dir or Path.cwd()).expanduser().resolve(),
-            settings=beacon_annotate_sites.settings_from_values(values),
+            settings=beacon_annotate_sites.settings_from_values(conf),
         )
     except (beacon_annotate_sites.AnnotateError, OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
+# --- beacon wgs -------------------------------------------------------------------
+
+
 @beacon.group("wgs")
 def beacon_wgs_group() -> None:
-    """Whole WGS chain: GLnexus -> PGx (AF/QC + PyPGx) -> SnpEff annotation."""
+    """Whole WGS chain: GLnexus -> PGx (AF/QC + PyPGx) -> SnpEff annotation (BU-ISCIII lablogs)."""
 
 
 @beacon_wgs_group.command("prepare")
-@click.option(
-    "-i", "--input", "input_path",
-    type=click.Path(path_type=Path, exists=True, file_okay=False),
-    required=True,
-    help="Folder with <sample>.hard-filtered.gvcf.gz (+ .tbi).",
-)
-@click.option(
-    "--samples-tsv",
-    type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    required=True,
-    help="sample_id <TAB> sex (M/F) <TAB> country_code: the samples genotyped and analysed.",
-)
+@click.option("-i", "--input", "input_path",
+              type=click.Path(path_type=Path, exists=True, file_okay=False), required=True,
+              help="Folder with <sample>.hard-filtered.gvcf.gz (+ .tbi).")
+@click.option("--samples-tsv", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              required=True,
+              help="sample_id <TAB> sex (M/F) <TAB> country_code: the samples genotyped and analysed.")
 @click.option("--ref-fasta", type=click.Path(path_type=Path, dir_okay=False), default=None,
               help="Reference the gVCFs were called against. Default: beacon.glnexus.ref_fasta.")
 @click.option("--chromosomes", default=None, help="As in beacon glnexus, e.g. 'chr1-chr22,chrX,chrY'.")
@@ -1591,61 +1807,40 @@ def beacon_wgs_group() -> None:
 @click.option("--prefix", default="pgx", show_default=True, help="Prefix of the PGx outputs.")
 @click.option("--no-pypgx", is_flag=True, help="Do not run the PyPGx workflow.")
 @click.option("--concat", is_flag=True, help="Also join the annotated chunks into one VCF.")
-@click.option(
-    "-o", "--output-dir",
-    type=click.Path(path_type=Path, file_okay=False),
-    default=None,
-    help="ANALYSIS folder of the service. Default: current folder.",
-)
+@_SERVICE_OPTION
 @click.pass_context
-def beacon_wgs_prepare_cmd(
-    ctx: click.Context,
-    input_path: Path,
-    samples_tsv: Path,
-    ref_fasta: Path | None,
-    chromosomes: str | None,
-    chunk_mb: int | None,
-    padding: int | None,
-    prefix: str,
-    no_pypgx: bool,
-    concat: bool,
-    output_dir: Path | None,
-) -> None:
-    """Prepare GLnexus, PGx and annotation at once (writes the folders and _01_wgs.sh, submits nothing)."""
+def beacon_wgs_prepare_cmd(ctx, input_path, samples_tsv, ref_fasta, chromosomes, chunk_mb,
+                           padding, prefix, no_pypgx, concat, service_dir) -> None:
+    """Lay out the service with the lablogs of the three steps (ANALYSIS/lablog_wgs)."""
     configure_module_logging(ctx, "beacon_wgs")
     configuration = ctx.obj["configuration"]
     gl_conf = get_config_value(configuration, "beacon.glnexus", {}) or {}
     pgx_conf = get_config_value(configuration, "beacon.pgx", {}) or {}
-    ann_conf = get_config_value(configuration, "beacon.annotate", {}) or {}
-    output_dir = (output_dir or Path.cwd()).expanduser().resolve()
+    service_dir = (service_dir or Path.cwd()).expanduser().resolve()
     ref = ref_fasta or gl_conf.get("ref_fasta") or pgx_conf.get("ref_fasta")
     try:
         if ref is None:
             raise beacon_wgs.WgsError("Missing --ref-fasta (or beacon.glnexus.ref_fasta)")
         beacon_wgs.prepare(
+            service_dir=service_dir,
             gvcf_dir=input_path.expanduser().resolve(),
             samples_tsv=samples_tsv.expanduser().resolve(),
-            ref_fasta=Path(ref).expanduser().resolve(),
+            ref_fasta=Path(ref).expanduser(),
             chromosomes=chromosomes or gl_conf.get("chromosomes"),
             chunk_mb=int(chunk_mb if chunk_mb is not None else gl_conf.get("chunk_mb")),
             padding=int(padding if padding is not None else gl_conf.get("padding")),
             prefix=prefix,
             run_pypgx=not no_pypgx,
             concat=concat,
-            output_dir=output_dir,
-            glnexus_settings=beacon_glnexus.settings_from_values(
-                {**gl_conf, "tmp_dir": gl_conf.get("tmp_dir") or output_dir.parent / "TMP"}
-            ),
-            pgx_settings=beacon_pgx.settings_from_values(pgx_conf),
-            annotate_settings=beacon_annotate_sites.settings_from_values(ann_conf),
         )
+        _write_service_config(service_dir, configuration, ("glnexus", "pgx", "annotate"))
     except (
         beacon_wgs.WgsError,
         beacon_glnexus.GlnexusError,
         beacon_pgx.PgxError,
         beacon_annotate_sites.AnnotateError,
         OSError,
-        subprocess.CalledProcessError,
+        ValueError,
     ) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -1702,202 +1897,6 @@ def beacon_wgs_finish_cmd(
         raise click.ClickException(str(exc)) from exc
 
 
-@beacon.command("glnexus")
-@click.option(
-    "-i", "--input", "input_path",
-    type=click.Path(path_type=Path, exists=True),
-    required=True,
-    help="Folder with <sample>.hard-filtered.gvcf.gz (+ .tbi), or a single gVCF.",
-)
-@click.option(
-    "--samples", "samples_file",
-    type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    default=None,
-    help="Text file with one sample ID per line: genotype only these gVCFs of --input.",
-)
-@click.option(
-    "--ref-fasta",
-    type=click.Path(path_type=Path, dir_okay=False),
-    default=None,
-    help="Reference FASTA the gVCFs were called against (its .fai defines the chunks).",
-)
-@click.option(
-    "--chromosomes",
-    default=None,
-    help="Comma-separated chromosomes or ranges, e.g. 'chr1-chr22,chrX,chrY' "
-         "(default), 'chr20-chr22' or 'chr17,chrX'.",
-)
-@click.option("--chunk-mb", type=click.IntRange(min=1), default=None, help="Chunk size in Mb.")
-@click.option("--padding", type=click.IntRange(min=0), default=None, help="bp genotyped on each side of a chunk.")
-@click.option(
-    "-o", "--output-dir",
-    type=click.Path(path_type=Path, file_okay=False),
-    default=None,
-    help="ANALYSIS folder where <DATE>_ANALYSIS01_GLNEXUS is created. Default: current folder.",
-)
-@click.option(
-    "--tmp-dir",
-    type=click.Path(path_type=Path, file_okay=False),
-    default=None,
-    help="Shared folder for the per-chunk work. Default: <output-dir>/../TMP (service TMP).",
-)
-@click.option("--glnexus-image", type=click.Path(path_type=Path, dir_okay=False), default=None)
-@click.option("--bcftools-image", type=click.Path(path_type=Path, dir_okay=False), default=None)
-@click.option(
-    "--glnexus-config",
-    default=None,
-    help="GLnexus YAML or preset name. Default: bundled goe_dragen_unfiltered_allfields.yml.",
-)
-@click.pass_context
-def beacon_glnexus_cmd(
-    ctx: click.Context,
-    input_path: Path,
-    samples_file: Path | None,
-    ref_fasta: Path | None,
-    chromosomes: str | None,
-    chunk_mb: int | None,
-    padding: int | None,
-    output_dir: Path | None,
-    tmp_dir: Path | None,
-    glnexus_image: Path | None,
-    bcftools_image: Path | None,
-    glnexus_config: str | None,
-) -> None:
-    """Prepare chunked GLnexus joint genotyping on Slurm (writes the analysis folder, submits nothing)."""
-    configure_module_logging(ctx, "beacon_glnexus")
-    conf = get_config_value(ctx.obj["configuration"], "beacon.glnexus", {}) or {}
-
-    def pick(cli_value, key):
-        return cli_value if cli_value is not None else conf.get(key)
-
-    output_dir = (output_dir or Path.cwd()).expanduser().resolve()
-    values = {
-        "glnexus_image": pick(glnexus_image, "glnexus_image"),
-        "bcftools_image": pick(bcftools_image, "bcftools_image"),
-        "glnexus_config": pick(glnexus_config, "glnexus_config"),
-        "tmp_dir": pick(tmp_dir, "tmp_dir") or output_dir.parent / "TMP",
-        "partition": conf.get("partition"),
-        "time": conf.get("time"),
-        "cpus": conf.get("cpus"),
-        "mem_gb": conf.get("mem_gb"),
-        "glnexus_mem_gb": conf.get("glnexus_mem_gb"),
-        "max_parallel": conf.get("max_parallel"),
-        "gb_per_mb_per_sample": conf.get("gb_per_mb_per_sample"),
-        "module_load": conf.get("module_load"),
-    }
-    ref = pick(ref_fasta, "ref_fasta")
-    try:
-        if ref is None:
-            raise beacon_glnexus.GlnexusError(
-                "Missing --ref-fasta (or beacon.glnexus.ref_fasta in the configuration)"
-            )
-        beacon_glnexus.prepare_analysis(
-            input_path=input_path.expanduser().resolve(),
-            samples_file=samples_file,
-            ref_fasta=Path(ref).expanduser().resolve(),
-            chromosomes=pick(chromosomes, "chromosomes"),
-            chunk_mb=int(pick(chunk_mb, "chunk_mb")),
-            padding=int(pick(padding, "padding")),
-            output_dir=output_dir,
-            settings=beacon_glnexus.settings_from_values(values),
-        )
-    except (beacon_glnexus.GlnexusError, OSError, subprocess.CalledProcessError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
-@beacon.command("pgx")
-@click.option(
-    "-i", "--input", "input_path",
-    type=click.Path(path_type=Path, exists=True),
-    required=True,
-    help="beacon glnexus analysis folder (chunks.bed + chunks/), a folder with "
-         "*.vcf.gz (+ index), or a single joint VCF.",
-)
-@click.option(
-    "--samples-tsv",
-    type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    required=True,
-    help="sample_id <TAB> sex (M/F) <TAB> country_code, header optional. May list "
-         "fewer samples than the VCF: the rest are removed.",
-)
-@click.option(
-    "--ref-fasta",
-    type=click.Path(path_type=Path, dir_okay=False),
-    default=None,
-    help="Reference the gVCFs were called against (bcftools norm --check-ref).",
-)
-@click.option("--prefix", default="pgx", show_default=True,
-              help="Prefix of the AF/QC outputs: <prefix>_<chunk>.sites.pass.vcf.gz.")
-@click.option("--no-af", is_flag=True, help="Do not run the AF/QC workflow (Snakefile).")
-@click.option("--no-pypgx", is_flag=True, help="Do not run the PyPGx workflow (Snakefile.pypgx).")
-@click.option(
-    "-o", "--output-dir",
-    type=click.Path(path_type=Path, file_okay=False),
-    default=None,
-    help="ANALYSIS folder where <DATE>_ANALYSIS02_PGX is created. Default: current folder.",
-)
-@click.option("--pgx-pilot-dir", type=click.Path(path_type=Path, file_okay=False), default=None,
-              help="Patched pgx_pilot v0.2.2 checkout.")
-@click.option("--pgx-env", default=None, help="micromamba environment of pgx_pilot (name or path).")
-@click.option("--pypgx-bundle", type=click.Path(path_type=Path, file_okay=False), default=None,
-              help="Downloaded PyPGx bundle folder.")
-@click.pass_context
-def pgx_cmd(
-    ctx: click.Context,
-    input_path: Path,
-    samples_tsv: Path,
-    ref_fasta: Path | None,
-    prefix: str,
-    no_af: bool,
-    no_pypgx: bool,
-    output_dir: Path | None,
-    pgx_pilot_dir: Path | None,
-    pgx_env: str | None,
-    pypgx_bundle: Path | None,
-) -> None:
-    """Prepare the pgx_pilot AF/QC and PyPGx workflows on Slurm (writes the analysis folder, submits nothing)."""
-    configure_module_logging(ctx, "beacon_pgx")
-    conf = get_config_value(ctx.obj["configuration"], "beacon.pgx", {}) or {}
-
-    def pick(cli_value, key):
-        return cli_value if cli_value is not None else conf.get(key)
-
-    values = {
-        "pgx_pilot_dir": pick(pgx_pilot_dir, "pgx_pilot_dir"),
-        "pgx_env": pick(pgx_env, "pgx_env"),
-        "pypgx_bundle": pick(pypgx_bundle, "pypgx_bundle"),
-        "af": conf.get("af"),
-        "pypgx": conf.get("pypgx"),
-    }
-    ref = pick(ref_fasta, "ref_fasta")
-    try:
-        if ref is None and not no_af:
-            raise beacon_pgx.PgxError(
-                "Missing --ref-fasta (or beacon.pgx.ref_fasta in the configuration)"
-            )
-        beacon_pgx.prepare_analysis(
-            input_path=input_path.expanduser().resolve(),
-            samples_tsv=samples_tsv.expanduser().resolve(),
-            ref_fasta=Path(ref or "").expanduser(),
-            prefix=prefix,
-            run_af=not no_af,
-            run_pypgx=not no_pypgx,
-            output_dir=(output_dir or Path.cwd()).expanduser().resolve(),
-            settings=beacon_pgx.settings_from_values(values),
-        )
-    except (beacon_pgx.PgxError, OSError, subprocess.CalledProcessError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
-@beacon.command("pgx-report")
-@click.argument("analysis_dir", type=click.Path(path_type=Path, exists=True, file_okay=False))
-def pgx_report_cmd(analysis_dir: Path) -> None:
-    """Refresh pgx_metrics.json and pgx_report.html of a beacon pgx analysis folder."""
-    try:
-        report = beacon_pgx.write_report(analysis_dir.expanduser().resolve())
-    except (beacon_pgx.PgxError, OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    log.info("HTML report: %s", report)
 
 
 @beacon.command("prepare-metadata")

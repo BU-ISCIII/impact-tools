@@ -1,0 +1,3 @@
+# lablog_glnexus (impact-tools {{VERSION}} beacon glnexus)
+# Dated GLnexus analysis folder; then run bash lablog inside it.
+mv ANALYSIS01_GLNEXUS "$(date '+%Y%m%d')_ANALYSIS01_GLNEXUS"

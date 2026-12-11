@@ -1,0 +1,18 @@
+# lablog_wgs (impact-tools {{VERSION}} beacon wgs)
+# Dated folders of the three steps (lablog_glnexus, lablog_pgx, lablog_annotation) and the
+# wrapper scripts _01_wgs.sh / _02_status_wgs.sh. Then either:
+#   bash _01_wgs.sh                        whole chain: each step's lablog + submission
+#   or, step by step, in each dated folder: bash lablog, then bash _01_*.sh
+set -e
+bash lablog_glnexus
+bash lablog_pgx
+bash lablog_annotation
+
+cat > _01_wgs.sh <<'WGS_SUBMIT_EOF'
+{{SUBMIT}}WGS_SUBMIT_EOF
+
+cat > _02_status_wgs.sh <<'WGS_STATUS_EOF'
+{{STATUS}}WGS_STATUS_EOF
+
+chmod 750 _01_wgs.sh _02_status_wgs.sh
+echo "Ready: bash _01_wgs.sh (whole chain) or bash lablog + bash _01_*.sh in each dated folder"

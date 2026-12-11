@@ -1,20 +1,20 @@
-"""Prepare the SnpEff annotation of sites-only VCFs on Slurm.
+"""SnpEff annotation of sites-only VCFs on Slurm, BU-ISCIII lablog style.
 
-The command plans only: it validates the inputs and the SnpEff installation and
-writes an analysis folder with bash sbatch scripts, following the BU-ISCIII
-lablog layout::
+`beacon annotate-sites prepare` (setup_service) writes ANALYSIS/lablog_annotation
+(mv ANALYSIS03_ANNOTATION <DATE>_ANALYSIS03_ANNOTATION) and
+ANALYSIS/ANALYSIS03_ANNOTATION/lablog. `bash lablog` inside the dated folder runs
+`beacon annotate-sites scripts` (write_scripts), which validates SnpEff and writes::
 
-    <output-dir>/<DATE>_ANALYSIS03_ANNOTATION/
-        chunks.tsv  annotate_merge.py
-        annotate.sbatch  annotate_concat.sbatch (with --concat)
-        _01_annotation.sh  _02_status_annotation.sh
-        logs/
-        chunks/<chunk>/{<chunk>.annotated.vcf.gz(.tbi), summary.tsv, snpeff.stderr, COMPLETED}
-        concat/<prefix>.<kind>.annotated.vcf.gz(.csi)   (with --concat)
+    chunks.tsv  annotate_merge.py
+    annotate.sbatch  annotate_concat.sbatch (with --concat)
+    _01_annotation.sh  _02_status_annotation.sh
+    logs/
+    chunks/<chunk>/{<chunk>.annotated.vcf.gz(.tbi), summary.tsv, snpeff.stderr, COMPLETED}
+    concat/<prefix>.<kind>.annotated.vcf.gz(.csi)   (with --concat)
 
 The input is a `beacon pgx` analysis folder (its AF/QC chunks, in order; the
 records expected per chunk are read from the PGx done markers when the task
-runs, so the folder can be prepared before PGx finishes), a folder with sites
+runs, so the scripts can be written before PGx finishes), a folder with sites
 VCFs, or a single sites VCF.
 """
 
@@ -26,6 +26,7 @@ import logging
 import re
 import shlex
 import shutil
+import sys
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -79,6 +80,8 @@ def find_inputs(input_path: Path, kind: str) -> tuple[list[AnnotateInput], str, 
     if kind not in KINDS:
         raise AnnotateError(f"--kind must be one of {', '.join(KINDS)}")
     metrics = input_path / "pgx_metrics.json"
+    if input_path.is_dir() and not metrics.is_file() and (input_path / "lablog").is_file():
+        raise AnnotateError(f"{input_path} has no pgx_metrics.json yet: run bash lablog there first")
     if input_path.is_dir() and metrics.is_file():
         info = json.loads(metrics.read_text(encoding="utf-8"))
         config = info.get("config") or {}
@@ -181,30 +184,33 @@ def render_template(name: str, values: dict[str, str]) -> str:
     return text
 
 
-def prepare_analysis(
+def write_scripts(
     *,
+    analysis_dir: Path,
     input_path: Path,
     kind: str,
     concat: bool,
-    output_dir: Path,
     settings: AnnotateSettings,
-    today: dt.date | None = None,
 ) -> Path:
-    """Validate everything and write the analysis folder. Submits nothing."""
-    snpeff_config = check_settings(settings)
-    inputs, prefix, from_pgx = find_inputs(input_path, kind)
+    """`beacon annotate-sites scripts` (run by the lablog): chunks.tsv and Slurm scripts.
 
-    date = (today or dt.date.today()).strftime("%Y%m%d")
-    analysis = output_dir.resolve() / f"{date}_ANALYSIS03_ANNOTATION"
-    if analysis.exists():
+    Writes into analysis_dir, the dated annotation folder. Submits nothing.
+    """
+    analysis = analysis_dir.resolve()
+    if (analysis / "_01_annotation.sh").exists():
         raise AnnotateError(
-            f"{analysis} already exists. To resume it run its _01_annotation.sh; "
-            "to start again remove it first."
+            f"{analysis} already has its scripts. To resume run _01_annotation.sh; "
+            "to generate them again remove them first."
         )
     if re.search(r"\s", str(analysis)):
         raise AnnotateError(f"The analysis path must not contain spaces: {analysis}")
-    (analysis / "chunks").mkdir(parents=True)
-    (analysis / "logs").mkdir()
+    snpeff_config = check_settings(settings)
+    inputs, prefix, from_pgx = find_inputs(input_path, kind)
+
+    match = re.match(r"^(\d{8})_", analysis.name)
+    date = match.group(1) if match else dt.date.today().strftime("%Y%m%d")
+    (analysis / "chunks").mkdir(exist_ok=True)
+    (analysis / "logs").mkdir(exist_ok=True)
 
     (analysis / "chunks.tsv").write_text(
         "".join(f"{i.name}\t{i.vcf}\t{i.done or '-'}\n" for i in inputs), encoding="utf-8"
@@ -264,9 +270,61 @@ def prepare_analysis(
     )
     if concat:
         log.info("Concat: %s", analysis / "concat" / values["CONCAT_NAME"])
-    log.info("Ready: %s", analysis)
-    log.info("Next: bash %s", analysis / "_01_annotation.sh")
+    log.info("Scripts ready in %s: bash _01_annotation.sh", analysis)
     return analysis
+
+
+ANALYSIS_TEMPLATE = "ANALYSIS03_ANNOTATION"
+PGX_GLOB = "../*_ANALYSIS02_PGX"
+
+
+def setup_service(
+    *, service_dir: Path, input_path: Path | None, kind: str, concat: bool
+) -> Path:
+    """`beacon annotate-sites prepare`: BU-ISCIII service layout with the lablogs.
+
+    Writes ANALYSIS/lablog_annotation (mv ANALYSIS03_ANNOTATION to its dated name)
+    and ANALYSIS/ANALYSIS03_ANNOTATION/lablog. Without input_path (beacon wgs) the
+    lablog takes the dated PGx folder of the same ANALYSIS (../*_ANALYSIS02_PGX).
+    Returns the template folder.
+    """
+    if kind not in KINDS:
+        raise AnnotateError(f"--kind must be one of {', '.join(KINDS)}")
+    if input_path is not None and not input_path.exists():
+        raise AnnotateError(f"Input not found: {input_path}")
+    analysis = service_dir.resolve() / "ANALYSIS"
+    template = analysis / ANALYSIS_TEMPLATE
+    if template.exists() or (analysis / "lablog_annotation").exists():
+        raise AnnotateError(
+            f"{analysis} already has the annotation lablogs: run bash lablog_annotation there"
+        )
+    for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
+        (service_dir / folder).mkdir(parents=True, exist_ok=True)
+    template.mkdir()
+
+    if input_path is None:
+        input_lines = (
+            f"pgx=({PGX_GLOB})\n"
+            '[ ${#pgx[@]} -eq 1 ] && [ -d "${pgx[0]}" ] || '
+            f'{{ echo "ERROR: expected one {PGX_GLOB} folder" >&2; exit 1; }}\n'
+        )
+        input_arg = '"${pgx[0]}"'
+    else:
+        input_lines = ""
+        input_arg = shlex.quote(str(input_path.resolve()))
+    values = {
+        "VERSION": __version__,
+        "ENV": sys.prefix,
+        "INPUT_LINES": input_lines,
+        "INPUT": input_arg,
+        "OPTIONS": f"--kind {kind}" + (" \\\n    --concat" if concat else ""),
+    }
+    (analysis / "lablog_annotation").write_text(
+        render_template("lablog_annotation", values), encoding="utf-8"
+    )
+    (template / "lablog").write_text(render_template("annotate_lablog", values), encoding="utf-8")
+    log.info("Annotation: lablogs in %s", analysis)
+    return template
 
 
 def settings_from_values(values: dict) -> AnnotateSettings:

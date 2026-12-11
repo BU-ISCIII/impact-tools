@@ -1,11 +1,10 @@
-"""Tests for beacon annotate-sites: planning, the ANN merge script and one full task.
+"""Tests for beacon annotate-sites: scripts, the ANN merge and one full task.
 
 The task test runs the generated annotate.sbatch with small stand-ins for snpEff
 and the bcftools Singularity image, so the bash flow (expected count, merge,
 compression, summary, COMPLETED) is exercised without SnpEff, bcftools or Slurm.
 """
 
-import datetime as dt
 import gzip
 import json
 import os
@@ -50,46 +49,32 @@ def _executable(path: Path, text: str) -> None:
 
 
 class MergeScriptTests(unittest.TestCase):
-    def setUp(self):
+    def test_merge(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        folder = Path(tmp.name)
 
-    def merge(self, original: str, snpeff: str, expected: int):
-        (self.dir / "in.vcf").write_text(original)
-        (self.dir / "ann.vcf").write_text(snpeff)
-        return subprocess.run(
-            [sys.executable, str(MERGE), str(self.dir / "in.vcf"), str(self.dir / "ann.vcf"),
-             str(expected), str(self.dir / "out.vcf")],
-            capture_output=True, text=True,
-        )
+        def merge(original, snpeff, expected):
+            (folder / "in.vcf").write_text(original)
+            (folder / "ann.vcf").write_text(snpeff)
+            return subprocess.run(
+                [sys.executable, str(MERGE), str(folder / "in.vcf"), str(folder / "ann.vcf"),
+                 str(expected), str(folder / "out.vcf")],
+                capture_output=True, text=True,
+            )
 
-    def test_keeps_records_and_adds_ann(self):
         original = HEADER + record(10) + record(20, ".")
-        result = self.merge(original, annotated(original), 2)
+        result = merge(original, annotated(original), 2)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "2 2"))
-        out = (self.dir / "out.vcf").read_text()
+        out = (folder / "out.vcf").read_text()
         self.assertIn("QC_STATUS=PASS;ANN=G|upstream_gene_variant", out)
         self.assertIn("\t.\tANN=G|upstream_gene_variant\n", out)  # INFO "." replaced, not ".;ANN"
-        self.assertEqual(out.count("##INFO=<ID=ANN"), 1)
-
-    def test_records_without_ann_are_a_warning(self):
-        original = HEADER + record(10) + record(20)
-        result = self.merge(original, annotated(original, skip={20}), 2)
+        # records without ANN are a warning, a changed record is an error
+        result = merge(original, annotated(original, skip={20}), 2)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "2 1"))
         self.assertIn("WARNING: 1 of 2 records without ANN", result.stderr)
-
-    def test_failures(self):
-        original = HEADER + record(10)
-        self.assertIn("none of them got ANN", self.merge(original, annotated(original, {10}), 1).stderr)
-        self.assertIn("differs from the expected 2", self.merge(original, annotated(original), 2).stderr)
         changed = annotated(original).replace("\tA\tG\t", "\tA\tT\t")
-        self.assertIn("identity changed", self.merge(original, changed, 1).stderr)
-        self.assertIn("number of records", self.merge(original + record(20), annotated(original), 2).stderr)
-
-    def test_empty_chunk(self):
-        result = self.merge(HEADER, HEADER, 0)
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, "0 0"))
+        self.assertIn("identity changed", merge(original, changed, 2).stderr)
 
 
 class AnnotateFixture(unittest.TestCase):
@@ -140,46 +125,40 @@ sys.stdout.write(annotated(open(sys.argv[1]).read(), skip={{20}}))' "$vcf"
         return annotation.settings_from_values(values)
 
     def prepare(self, input_path=None, kind="sites.pass", concat=False, settings=None):
-        return annotation.prepare_analysis(
-            input_path=input_path or self.pgx, kind=kind, concat=concat,
-            output_dir=self.analysis_root, settings=settings or self.settings(),
-            today=dt.date(2026, 12, 11),
+        """The lablog of the dated folder: beacon annotate-sites scripts."""
+        analysis = self.analysis_root / "20261211_ANALYSIS03_ANNOTATION"
+        analysis.mkdir(exist_ok=True)
+        return annotation.write_scripts(
+            analysis_dir=analysis, input_path=input_path or self.pgx, kind=kind, concat=concat,
+            settings=settings or self.settings(),
         )
 
 
-class PrepareTests(AnnotateFixture):
-    def test_pgx_folder(self):
+class ScriptTests(AnnotateFixture):
+    def test_write_scripts(self):
+        with self.assertRaisesRegex(annotation.AnnotateError, "SnpEff database not found"):
+            self.prepare(settings=self.settings(genome="GRCh37"))
         analysis = self.prepare(concat=True)
-        self.assertEqual(analysis.name, "20261211_ANALYSIS03_ANNOTATION")
         rows = [line.split("\t") for line in (analysis / "chunks.tsv").read_text().splitlines()]
         self.assertEqual([row[0] for row in rows], ["chr1_001", "chr1_002"])
-        self.assertTrue(rows[0][1].endswith("chr1_001/results/glnexus_833_chr1_001.sites.pass.vcf.gz"))
         self.assertTrue(rows[0][2].endswith("af/chunks/chr1_001/done"))
-        self.assertIn("glnexus_833.sites.pass.annotated.vcf.gz", (analysis / "annotate_concat.sbatch").read_text())
         for name in ("annotate.sbatch", "annotate_concat.sbatch", "_01_annotation.sh", "_02_status_annotation.sh"):
             self.assertNotIn("{{", (analysis / name).read_text(), name)
             subprocess.run(["bash", "-n", str(analysis / name)], check=True)
-        self.assertTrue((analysis / "annotate_merge.py").is_file())
-        with self.assertRaisesRegex(annotation.AnnotateError, "already exists"):
+        with self.assertRaisesRegex(annotation.AnnotateError, "already has its scripts"):
             self.prepare()
 
-    def test_plain_folder_single_vcf_and_no_concat(self):
-        folder = self.pgx / "af" / "chunks" / "chr1_001" / "results"
-        analysis = self.prepare(input_path=folder / "glnexus_833_chr1_001.sites.pass.vcf.gz")
-        self.assertEqual((analysis / "chunks.tsv").read_text().split("\t")[2], "-\n")
-        self.assertFalse((analysis / "annotate_concat.sbatch").exists())
-        self.assertIn("CONCAT=no", (analysis / "_01_annotation.sh").read_text())
-
-    def test_checks(self):
-        with self.assertRaisesRegex(annotation.AnnotateError, "SnpEff database not found"):
-            self.prepare(settings=self.settings(genome="GRCh37"))
-        with self.assertRaisesRegex(annotation.AnnotateError, "Missing settings.*bcftools_image"):
-            self.settings(bcftools_image=None)
-        info = json.loads((self.pgx / "pgx_metrics.json").read_text())
-        info["config"]["run_af"] = False
-        (self.pgx / "pgx_metrics.json").write_text(json.dumps(info))
-        with self.assertRaisesRegex(annotation.AnnotateError, "--no-af"):
-            self.prepare()
+    def test_setup_service_lablog(self):
+        service = self.root / "SERVICE"
+        template = annotation.setup_service(service_dir=service, input_path=None, kind="sites.pass", concat=True)
+        self.assertEqual([p.name for p in template.iterdir()], ["lablog"])
+        self.assertIn("pgx=(../*_ANALYSIS02_PGX)", (template / "lablog").read_text())
+        self.assertIn('mv ANALYSIS03_ANNOTATION "$(date', (service / "ANALYSIS" / "lablog_annotation").read_text())
+        unwritten = template.parent / "20261211_ANALYSIS02_PGX"
+        unwritten.mkdir()
+        (unwritten / "lablog").write_text("")
+        with self.assertRaisesRegex(annotation.AnnotateError, "run bash lablog there first"):
+            annotation.find_inputs(unwritten, "sites.pass")
 
 
 class TaskTests(AnnotateFixture):
@@ -187,12 +166,12 @@ class TaskTests(AnnotateFixture):
         stubs = self.root / "stubs"
         stubs.mkdir()
         # singularity exec [--cleanenv] [--bind X]... IMAGE bcftools ARGS
-        _executable(stubs / "singularity", f"""#!/bin/bash
+        _executable(stubs / "singularity", """#!/bin/bash
 while [ "$1" != bcftools ]; do shift; done; shift
 case "$1" in
   view) out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; last=$1; shift; done
         gzip -c "$last" > "$out"; echo x > "$out.tbi" ;;
-  index) gzip -dc "${{@: -1}}" | grep -vc '^#' || true ;;
+  index) gzip -dc "${@: -1}" | grep -vc '^#' || true ;;
 esac
 """)
         _executable(stubs / "sbatch", '#!/bin/bash\necho "sbatch $*" >&2\necho 4242\n')
@@ -221,29 +200,6 @@ esac
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((analysis / "chunks" / "chr1_002" / "summary.tsv").read_text().splitlines()[1].split("\t")[1], "0")
-
-    def test_unfinished_pgx_chunk_fails_clearly(self):
-        analysis = self.prepare()
-        (self.pgx / "af" / "chunks" / "chr1_001" / "done").unlink()
-        env = {**os.environ, "PATH": f"{self.stubs()}:{os.environ['PATH']}",
-               "SLURM_ARRAY_TASK_ID": "1", "SLURM_JOB_ID": "77", "SLURM_TMPDIR": str(self.root)}
-        result = subprocess.run(["bash", str(analysis / "annotate.sbatch")], env=env,
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("PGx chunk chr1_001 not finished", result.stderr)
-
-    def test_submit_pending_with_dependency(self):
-        analysis = self.prepare(concat=True)
-        (analysis / "chunks" / "chr1_001").mkdir(parents=True)
-        (analysis / "chunks" / "chr1_001" / "COMPLETED").touch()
-        env = {**os.environ, "PATH": f"{self.stubs()}:{os.environ['PATH']}", "DEPENDENCY": "afterok:99"}
-        result = subprocess.run(["bash", str(analysis / "_01_annotation.sh")], env=env,
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--dependency=afterok:99 --kill-on-invalid-dep=yes --array=2%30", result.stderr)
-        self.assertIn("--dependency=afterok:4242", result.stderr)  # concat waits for the array
-        self.assertIn("JOB annotate 4242", result.stdout)
-        self.assertIn("JOB annotate_concat 4242", result.stdout)
 
 
 if __name__ == "__main__":

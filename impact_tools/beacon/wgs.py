@@ -1,28 +1,26 @@
-"""Prepare the whole Beacon WGS chain at once: GLnexus -> PGx -> SnpEff annotation.
+"""The whole Beacon WGS chain, BU-ISCIII lablog style: GLnexus -> PGx -> SnpEff annotation.
 
-`beacon wgs prepare` runs on the login node and prepares the three analysis
-folders with the same code as `beacon glnexus`, `beacon pgx` and
-`beacon annotate-sites`, before any of them has run::
+`beacon wgs prepare` lays out the service with the lablogs of the three steps::
 
-    <output-dir>/
-        <DATE>_ANALYSIS01_GLNEXUS/     (beacon glnexus)
-        <DATE>_ANALYSIS02_PGX/         (beacon pgx, AF/QC + PyPGx)
-        <DATE>_ANALYSIS03_ANNOTATION/  (beacon annotate-sites)
-        _01_wgs.sh  _02_status_wgs.sh
+    <service>/DOC/samples.tsv  DOC/impact_tools_beacon.json   RESULTS/lablog_beacon_results  TMP/
+    <service>/ANALYSIS/samples_id.txt
+        lablog_wgs  lablog_glnexus  lablog_pgx  lablog_annotation
+        ANALYSIS01_GLNEXUS/lablog  ANALYSIS02_PGX/lablog  ANALYSIS03_ANNOTATION/lablog
 
-_01_wgs.sh calls the _01 script of each step in order, so every step submits
-what is not finished and waits (afterok) for the jobs of the previous step.
-One sample sheet drives everything: GLnexus genotypes exactly its samples.
+`bash lablog_wgs` in ANALYSIS moves the three folders to their dated names and
+writes _01_wgs.sh and _02_status_wgs.sh. _01_wgs.sh runs the lablog of each step
+that has no scripts yet and submits the chain with Slurm dependencies; each step
+can also be run by hand (bash lablog, then bash _01_*.sh in its dated folder).
 """
 
 from __future__ import annotations
 
-import datetime as dt
 import logging
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from importlib.resources import files
 from pathlib import Path
@@ -34,7 +32,13 @@ log = logging.getLogger(__name__)
 
 SUBMIT_SCRIPT = "_01_wgs.sh"
 STATUS_SCRIPT = "_02_status_wgs.sh"
+WGS_LABLOG = "lablog_wgs"
 RESULTS_LABLOG = "lablog_beacon_results"
+STEPS = {
+    "GLNEXUS": "ANALYSIS01_GLNEXUS",
+    "PGX": "ANALYSIS02_PGX",
+    "ANNOTATION": "ANALYSIS03_ANNOTATION",
+}
 
 
 class WgsError(ValueError):
@@ -47,13 +51,14 @@ def _render(name: str, values: dict[str, str]) -> str:
     )
     for key, value in values.items():
         text = text.replace("{{" + key + "}}", value)
-    if "{{" in text:
+    if re.search(r"\{\{[A-Z_]+\}\}", text):
         raise WgsError(f"Unfilled template fields in {name}")
     return text
 
 
 def prepare(
     *,
+    service_dir: Path,
     gvcf_dir: Path,
     samples_tsv: Path,
     ref_fasta: Path,
@@ -63,101 +68,55 @@ def prepare(
     prefix: str,
     run_pypgx: bool,
     concat: bool,
-    output_dir: Path,
-    glnexus_settings: glnexus.GlnexusSettings,
-    pgx_settings: pgx.PgxSettings,
-    annotate_settings: annotate_sites.AnnotateSettings,
-    today: dt.date | None = None,
-) -> list[Path]:
-    """Prepare the three steps; if one fails, remove the folders created here."""
-    output_dir = output_dir.resolve()
-    for name in (SUBMIT_SCRIPT, STATUS_SCRIPT):
-        if (output_dir / name).exists():
-            raise WgsError(
-                f"{output_dir / name} already exists: this folder already has a wgs run. "
-                f"To resume it run {SUBMIT_SCRIPT}."
-            )
-    # Cheap checks of the later steps first, so a wrong setting fails before any folder exists.
+) -> Path:
+    """Write the service layout and the lablogs of the three steps. Returns ANALYSIS."""
+    service_dir = service_dir.resolve()
+    analysis = service_dir / "ANALYSIS"
+    existing = [
+        name for name in (WGS_LABLOG, "lablog_glnexus", "lablog_pgx", "lablog_annotation",
+                          *STEPS.values())
+        if (analysis / name).exists()
+    ]
+    if existing:
+        raise WgsError(f"{analysis} already has {', '.join(existing)}: this service is prepared")
     samples = pgx.parse_samples_tsv(samples_tsv)
-    annotate_sites.check_settings(annotate_settings)
-    pgx.check_checkout(pgx_settings.pgx_pilot_dir.expanduser().resolve(), True, run_pypgx)
 
-    created: list[Path] = []
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            sample_ids = Path(tmp) / "samples_id.txt"
-            sample_ids.write_text("".join(f"{s.sample_id}\n" for s in samples))
-            created.append(
-                glnexus.prepare_analysis(
-                    input_path=gvcf_dir,
-                    samples_file=sample_ids,
-                    ref_fasta=ref_fasta,
-                    chromosomes=chromosomes,
-                    chunk_mb=chunk_mb,
-                    padding=padding,
-                    output_dir=output_dir,
-                    settings=glnexus_settings,
-                    today=today,
-                )
-            )
-        created.append(
-            pgx.prepare_analysis(
-                input_path=created[0],
-                samples_tsv=samples_tsv,
-                ref_fasta=ref_fasta,
-                prefix=prefix,
-                run_af=True,
-                run_pypgx=run_pypgx,
-                output_dir=output_dir,
-                settings=pgx_settings,
-                today=today,
-                pending_input=True,
-            )
+    with tempfile.TemporaryDirectory() as tmp:
+        sample_ids = Path(tmp) / "samples_id.txt"
+        sample_ids.write_text("".join(f"{s.sample_id}\n" for s in samples))
+        # GLnexus genotypes exactly the samples of the sheet
+        glnexus.setup_service(
+            service_dir=service_dir, input_path=gvcf_dir, samples_file=sample_ids,
+            ref_fasta=ref_fasta, chromosomes=chromosomes, chunk_mb=chunk_mb, padding=padding,
         )
-        created.append(
-            annotate_sites.prepare_analysis(
-                input_path=created[1],
-                kind="sites.pass",
-                concat=concat,
-                output_dir=output_dir,
-                settings=annotate_settings,
-                today=today,
-            )
-        )
-    except Exception:
-        for folder in created:
-            shutil.rmtree(folder, ignore_errors=True)
-        raise
+    pgx.setup_service(
+        service_dir=service_dir, input_path=None, samples_tsv=samples_tsv, ref_fasta=ref_fasta,
+        prefix=prefix, run_af=True, run_pypgx=run_pypgx,
+    )
+    annotate_sites.setup_service(
+        service_dir=service_dir, input_path=None, kind="sites.pass", concat=concat
+    )
 
-    values = {
-        "VERSION": __version__,
-        "GENERATED": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "GLNEXUS_DIR": str(created[0]),
-        "PGX_DIR": str(created[1]),
-        "ANNOTATION_DIR": str(created[2]),
-        "STATUS_SCRIPT": str(output_dir / STATUS_SCRIPT),
-    }
-    for template, target in (("wgs_submit.sh", SUBMIT_SCRIPT), ("wgs_status.sh", STATUS_SCRIPT)):
-        path = output_dir / target
-        path.write_text(_render(template, values), encoding="utf-8")
-        path.chmod(0o750)
+    values = {"VERSION": __version__, "ENV": sys.prefix}
+    lablog = _render(WGS_LABLOG, {
+        **values,
+        "SUBMIT": _render("wgs_submit.sh", values),
+        "STATUS": _render("wgs_status.sh", values),
+    })
+    (analysis / WGS_LABLOG).write_text(lablog, encoding="utf-8")
 
-    # BU-ISCIII layout: the delivery is built by a lablog in the service RESULTS folder
-    results = output_dir.parent / "RESULTS"
-    results.mkdir(exist_ok=True)
-    lablog = results / RESULTS_LABLOG
-    if lablog.exists():
-        log.info("Kept the existing %s", lablog)
+    # The delivery is built by a lablog in the service RESULTS folder
+    results_lablog = service_dir / "RESULTS" / RESULTS_LABLOG
+    if results_lablog.exists():
+        log.info("Kept the existing %s", results_lablog)
     else:
-        lablog.write_text(
-            _render(RESULTS_LABLOG, {"ANALYSIS_NAME": output_dir.name}), encoding="utf-8"
+        results_lablog.write_text(
+            _render(RESULTS_LABLOG, {"ANALYSIS_NAME": analysis.name}), encoding="utf-8"
         )
-        log.info("Delivery lablog: %s", lablog)
 
-    log.info("WGS chain ready: %s", ", ".join(folder.name for folder in created))
-    log.info("Next: bash %s (submits everything with dependencies)", output_dir / SUBMIT_SCRIPT)
-    log.info("Progress: bash %s", output_dir / STATUS_SCRIPT)
-    return created
+    log.info("Service ready: %s (ANALYSIS, DOC, RESULTS, TMP)", service_dir)
+    log.info("Next: cd %s && bash %s", analysis, WGS_LABLOG)
+    return analysis
 
 
 # ---------------------------------------------------------------------------
@@ -173,14 +132,14 @@ def _script_variable(script: Path, name: str) -> str:
 
 
 def read_steps(analysis_dir: Path) -> dict[str, Path]:
-    """The three step folders of a wgs run, as written in its _01_wgs.sh."""
-    script = analysis_dir / SUBMIT_SCRIPT
-    if not script.is_file():
-        raise WgsError(f"{script} not found: not an ANALYSIS folder prepared by beacon wgs")
-    return {
-        step: Path(_script_variable(script, step))
-        for step in ("GLNEXUS", "PGX", "ANNOTATION")
-    }
+    """The dated folder of each step in ANALYSIS (exactly one each)."""
+    steps = {}
+    for key, name in STEPS.items():
+        found = [p for p in analysis_dir.glob(f"*_{name}") if p.is_dir()]
+        if len(found) != 1:
+            raise WgsError(f"Expected one *_{name} folder in {analysis_dir}, found {len(found)}")
+        steps[key] = found[0]
+    return steps
 
 
 def _lines(path: Path) -> list[str]:

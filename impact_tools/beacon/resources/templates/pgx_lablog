@@ -1,0 +1,10 @@
+# lablog (impact-tools {{VERSION}} beacon pgx)
+# Run inside the dated ANALYSIS02_PGX folder: writes the pgx_pilot work folders and the
+# Slurm scripts (pgx_af.sbatch, pypgx.sbatch, _00_test_pgx.sh, _01_pgx.sh,
+# _02_status_pgx.sh, _03_report_pgx.sh). Then: bash _01_pgx.sh
+# Tool paths and Slurm resources: ../../DOC/impact_tools_beacon.json (edit before running).
+# Needs impact-tools: micromamba activate {{ENV}}
+{{INPUT_LINES}}impact-tools --config-file ../../DOC/impact_tools_beacon.json beacon pgx scripts \
+    --input {{INPUT}} \
+    --samples-tsv ../../DOC/samples.tsv \
+    {{OPTIONS}}

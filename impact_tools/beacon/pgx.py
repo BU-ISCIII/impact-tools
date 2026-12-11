@@ -1,16 +1,17 @@
-"""Prepare the two pgx_pilot workflows on Slurm from GLnexus joint VCFs.
+"""The two pgx_pilot workflows on Slurm from GLnexus joint VCFs, BU-ISCIII lablog style.
 
-The command plans only: it validates the inputs, the patched pgx_pilot checkout
-and its micromamba environment, and writes an analysis folder with bash sbatch
-scripts, following the BU-ISCIII lablog layout::
+`beacon pgx prepare` (setup_service) lays out the service: DOC/samples.tsv,
+ANALYSIS/lablog_pgx (mv ANALYSIS02_PGX <DATE>_ANALYSIS02_PGX) and
+ANALYSIS/ANALYSIS02_PGX/lablog. `bash lablog` inside the dated folder runs
+`beacon pgx scripts` (write_scripts), which validates the patched pgx_pilot
+checkout and its micromamba environment and writes::
 
-    <output-dir>/<DATE>_ANALYSIS02_PGX/
-        samples.tsv  samples_id.txt  pgx_metrics.json  pgx_report.html
-        pgx_af.sbatch  pypgx.sbatch
-        _00_test_pgx.sh  _01_pgx.sh  _02_status_pgx.sh  _03_report_pgx.sh
-        logs/
-        af/chunks.tsv  af/resources_shared/  af/chunks/<chunk>/{config.yaml, results/, done}
-        pypgx/{config.yaml, resources/, scripts, input/genes.bed, results/pgx/, done}
+    samples.tsv  samples_id.txt  pgx_metrics.json  pgx_report.html
+    pgx_af.sbatch  pypgx.sbatch
+    _00_test_pgx.sh  _01_pgx.sh  _02_status_pgx.sh  _03_report_pgx.sh
+    logs/
+    af/chunks.tsv  af/resources_shared/  af/chunks/<chunk>/{config.yaml, results/, done}
+    pypgx/{config.yaml, resources/, scripts, input/genes.bed, results/pgx/, done}
 
 Workflow A (AF/QC, pgx_pilot Snakefile) runs as an array with one task per input
 VCF. Workflow B (PyPGx, Snakefile.pypgx) runs once on the target gene regions
@@ -28,6 +29,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -109,15 +111,13 @@ def _vcf_index(path: Path) -> Path | None:
     return None
 
 
-def find_input_vcfs(
-    input_path: Path, pending: bool = False
-) -> tuple[list[InputVcf], Path | None]:
+def find_input_vcfs(input_path: Path) -> tuple[list[InputVcf], Path | None]:
     """Return the input VCFs in order, plus the chunk BED when there is one.
 
-    Accepts a `beacon glnexus` analysis folder (chunks.bed + chunks/, every chunk
-    finished), any folder with *.vcf.gz, or a single VCF. With pending=True (used
-    by beacon wgs) a glnexus folder whose chunks do not exist yet is accepted:
-    the tasks check their chunk when they run.
+    Accepts a `beacon glnexus` analysis folder (chunks.bed + chunks/), any folder
+    with *.vcf.gz, or a single VCF. A glnexus folder may still be running: its
+    chunks are checked by each task when it runs (beacon wgs prepares every step
+    before GLnexus starts).
     """
     bed = None
     if input_path.is_dir() and (input_path / "chunks.bed").is_file():
@@ -126,16 +126,15 @@ def find_input_vcfs(
         unfinished = [
             name for name in names if not (input_path / "chunks" / f"{name}.done").is_file()
         ]
-        if unfinished and not pending:
-            raise PgxError(
-                f"{len(unfinished)} GLnexus chunk(s) not finished in {input_path}: "
-                + ", ".join(unfinished[:20])
+        if unfinished:
+            log.warning(
+                "%d GLnexus chunk(s) not finished yet: each task checks its chunk when it runs",
+                len(unfinished),
             )
         vcfs = [InputVcf(name, input_path / "chunks" / f"{name}.vcf.gz") for name in names]
-        if pending:
-            return [InputVcf(v.name, v.path.absolute()) for v in vcfs], bed
-    elif pending:
-        raise PgxError(f"Only a beacon glnexus folder can be prepared before it finishes: {input_path}")
+        return [InputVcf(v.name, v.path.absolute()) for v in vcfs], bed
+    elif input_path.is_dir() and (input_path / "lablog").is_file():
+        raise PgxError(f"{input_path} has no chunks.bed yet: run bash lablog there first")
     elif input_path.is_dir():
         paths = sorted(input_path.glob("*.vcf.gz"), key=lambda p: _natural_key(p.name))
         if not paths:
@@ -363,26 +362,33 @@ def _check_resources(label: str, resources: SlurmResources) -> None:
         raise PgxError(f"cpus, mem_gb and max_parallel of {label} must be >= 1")
 
 
-def prepare_analysis(
+def write_scripts(
     *,
+    analysis_dir: Path,
     input_path: Path,
     samples_tsv: Path,
     ref_fasta: Path,
     prefix: str,
     run_af: bool,
     run_pypgx: bool,
-    output_dir: Path,
     settings: PgxSettings,
-    today: dt.date | None = None,
-    pending_input: bool = False,
 ) -> Path:
-    """Validate everything and write the analysis folder. Submits nothing.
+    """`beacon pgx scripts` (run by the lablog): work folders and Slurm scripts.
 
-    pending_input (beacon wgs): the input is a beacon glnexus folder that has not
-    finished; the samples are checked against its samples_id.txt.
+    Writes into analysis_dir, the dated PGx folder. Submits nothing. With a beacon
+    glnexus folder as input, the samples are checked against its samples_id.txt.
     """
     if not (run_af or run_pypgx):
         raise PgxError("--no-af and --no-pypgx together leave nothing to run")
+    analysis = analysis_dir.resolve()
+    leftovers = [n for n in ("_01_pgx.sh", "af", "pypgx", METRICS_FILE) if (analysis / n).exists()]
+    if leftovers:
+        raise PgxError(
+            f"{analysis} already has {', '.join(leftovers)}. To resume run _01_pgx.sh; "
+            "to generate the scripts again remove them first."
+        )
+    if re.search(r"\s", str(analysis)):
+        raise PgxError(f"The analysis path must not contain spaces: {analysis}")
     if not _SAFE_NAME_RE.match(prefix):
         raise PgxError(f"Invalid --prefix: {prefix}")
     _check_resources("af", settings.af)
@@ -414,9 +420,9 @@ def prepare_analysis(
     if run_af and not (ref_fasta.is_file() and fai.is_file()):
         raise PgxError(f"Reference or .fai not found: {ref_fasta}")
 
-    vcfs, chunk_bed = find_input_vcfs(input_path, pending=pending_input)
+    vcfs, chunk_bed = find_input_vcfs(input_path)
     samples = parse_samples_tsv(samples_tsv)
-    if pending_input:
+    if chunk_bed is not None:
         source = input_path / "samples_id.txt"
         in_vcf = [line for line in source.read_text().splitlines() if line]
     else:
@@ -435,16 +441,9 @@ def prepare_analysis(
             "removed before both workflows"
         )
 
-    date = (today or dt.date.today()).strftime("%Y%m%d")
-    analysis = output_dir.resolve() / f"{date}_ANALYSIS02_PGX"
-    if analysis.exists():
-        raise PgxError(
-            f"{analysis} already exists. To resume it run its _01_pgx.sh; "
-            "to start again remove it first."
-        )
-    if re.search(r"\s", str(analysis)):
-        raise PgxError(f"The analysis path must not contain spaces: {analysis}")
-    (analysis / "logs").mkdir(parents=True)
+    match = re.match(r"^(\d{8})_", analysis.name)
+    date = match.group(1) if match else dt.date.today().strftime("%Y%m%d")
+    (analysis / "logs").mkdir(exist_ok=True)
 
     (analysis / "samples.tsv").write_text(
         "sample_id\tsex\tcountry_code\n"
@@ -571,7 +570,6 @@ def prepare_analysis(
             "prefix": prefix,
             "run_af": run_af,
             "run_pypgx": run_pypgx,
-            "pending_input": pending_input,
             "pgx_pilot_dir": str(pgx_dir),
             "pgx_pilot_version": checkout_version(pgx_dir),
             "pgx_env": str(env),
@@ -600,11 +598,87 @@ def prepare_analysis(
         )
     if run_pypgx:
         log.info("PyPGx: %d gene regions in %d input VCF(s)", n_genes, len(selected))
-    log.info("Ready: %s", analysis)
-    if run_af:
-        log.info("Dry run: bash %s", analysis / "_00_test_pgx.sh")
-    log.info("Next: bash %s", analysis / "_01_pgx.sh")
+    log.info(
+        "Scripts ready in %s: %sbash _01_pgx.sh", analysis,
+        "bash _00_test_pgx.sh (dry run, needs the first GLnexus chunk), then " if run_af else "",
+    )
     return analysis
+
+
+ANALYSIS_TEMPLATE = "ANALYSIS02_PGX"
+GLNEXUS_GLOB = "../*_ANALYSIS01_GLNEXUS"
+
+
+def setup_service(
+    *,
+    service_dir: Path,
+    input_path: Path | None,
+    samples_tsv: Path,
+    ref_fasta: Path | None,
+    prefix: str,
+    run_af: bool,
+    run_pypgx: bool,
+) -> Path:
+    """`beacon pgx prepare`: BU-ISCIII service layout with the PGx lablogs.
+
+    Copies the sample sheet to DOC/samples.tsv and writes ANALYSIS/lablog_pgx (mv
+    ANALYSIS02_PGX to its dated name) and ANALYSIS/ANALYSIS02_PGX/lablog. Without
+    input_path (beacon wgs) the lablog takes the dated GLnexus folder of the same
+    ANALYSIS (../*_ANALYSIS01_GLNEXUS). Returns the template folder.
+    """
+    if not (run_af or run_pypgx):
+        raise PgxError("--no-af and --no-pypgx together leave nothing to run")
+    if not _SAFE_NAME_RE.match(prefix):
+        raise PgxError(f"Invalid --prefix: {prefix}")
+    samples = parse_samples_tsv(samples_tsv)
+    if input_path is not None and not input_path.exists():
+        raise PgxError(f"Input not found: {input_path}")
+
+    analysis = service_dir.resolve() / "ANALYSIS"
+    template = analysis / ANALYSIS_TEMPLATE
+    if template.exists() or (analysis / "lablog_pgx").exists():
+        raise PgxError(f"{analysis} already has the PGx lablogs: run bash lablog_pgx there")
+    for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
+        (service_dir / folder).mkdir(parents=True, exist_ok=True)
+    sheet = service_dir.resolve() / "DOC" / "samples.tsv"
+    text = "sample_id\tsex\tcountry_code\n" + "".join(
+        f"{s.sample_id}\t{s.sex}\t{s.country_code}\n" for s in samples
+    )
+    if sheet.exists() and parse_samples_tsv(sheet) != samples:
+        raise PgxError(f"{sheet} already exists with other samples")
+    if not sheet.exists():
+        sheet.write_text(text, encoding="utf-8")
+    template.mkdir()
+
+    if input_path is None:
+        input_lines = (
+            f"glnexus=({GLNEXUS_GLOB})\n"
+            '[ ${#glnexus[@]} -eq 1 ] && [ -d "${glnexus[0]}" ] || '
+            f'{{ echo "ERROR: expected one {GLNEXUS_GLOB} folder" >&2; exit 1; }}\n'
+        )
+        input_arg = '"${glnexus[0]}"'
+    else:
+        input_lines = ""
+        input_arg = shlex.quote(str(input_path.resolve()))
+    options = []
+    if ref_fasta is not None:
+        options.append(f"--ref-fasta {shlex.quote(str(ref_fasta.resolve()))}")
+    options.append(f"--prefix {prefix}")
+    if not run_af:
+        options.append("--no-af")
+    if not run_pypgx:
+        options.append("--no-pypgx")
+    values = {
+        "VERSION": __version__,
+        "ENV": sys.prefix,
+        "INPUT_LINES": input_lines,
+        "INPUT": input_arg,
+        "OPTIONS": " \\\n    ".join(options),
+    }
+    (analysis / "lablog_pgx").write_text(render_template("lablog_pgx", values), encoding="utf-8")
+    (template / "lablog").write_text(render_template("pgx_lablog", values), encoding="utf-8")
+    log.info("PGx: %d samples in %s, lablogs in %s", len(samples), sheet, analysis)
+    return template
 
 
 # ---------------------------------------------------------------------------

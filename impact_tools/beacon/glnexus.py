@@ -1,13 +1,16 @@
-"""Prepare a chunked GLnexus joint genotyping of DRAGEN gVCFs on Slurm.
+"""Chunked GLnexus joint genotyping of DRAGEN gVCFs on Slurm, BU-ISCIII lablog style.
 
-The command only plans: it validates the inputs, tiles the genome into chunks and
-writes an analysis folder with a bash sbatch array and helper scripts, following
-the BU-ISCIII lablog layout::
+`beacon glnexus prepare` (setup_service) lays out the service and its lablogs::
 
-    <output-dir>/<DATE>_ANALYSIS01_GLNEXUS/
-        chunks.bed  samples_id.txt  glnexus_config.yml
-        glnexus.sbatch  _01_glnexus.sh  _02_status_glnexus.sh
-        logs/  chunks/<chunk>.vcf.gz(.tbi)  chunks/<chunk>.timing.tsv  chunks/<chunk>.done
+    <service>/ANALYSIS/samples_id.txt
+    <service>/ANALYSIS/lablog_glnexus            mv ANALYSIS01_GLNEXUS <DATE>_ANALYSIS01_GLNEXUS
+    <service>/ANALYSIS/ANALYSIS01_GLNEXUS/lablog <service>/DOC  RESULTS  TMP
+
+`bash lablog` inside the dated folder runs `beacon glnexus scripts` (write_scripts)::
+
+    chunks.bed  samples_id.txt  glnexus_config.yml
+    glnexus.sbatch  _01_glnexus.sh  _02_status_glnexus.sh
+    logs/  chunks/<chunk>.vcf.gz(.tbi)  chunks/<chunk>.timing.tsv  chunks/<chunk>.done
 
 Each array task genotypes the padded chunk and keeps the records whose POS falls
 inside the core chunk, so the chunk VCFs never overlap and need no merging.
@@ -21,6 +24,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -362,19 +366,98 @@ def _glnexus_config(value: str | None, analysis_dir: Path) -> tuple[str, Path | 
     return str(target), target
 
 
-def prepare_analysis(
+ANALYSIS_TEMPLATE = "ANALYSIS01_GLNEXUS"
+
+
+def _folder_date(folder: Path) -> str:
+    """YYYYMMDD prefix of a dated analysis folder (today if it has none)."""
+    match = re.match(r"^(\d{8})_", folder.name)
+    return match.group(1) if match else dt.date.today().strftime("%Y%m%d")
+
+
+def _write_once(path: Path, text: str) -> None:
+    """Write a file of the service; keep it if it already has this content."""
+    if path.exists():
+        if path.read_text(encoding="utf-8") != text:
+            raise GlnexusError(f"{path} already exists with other content")
+        return
+    path.write_text(text, encoding="utf-8")
+
+
+def setup_service(
     *,
+    service_dir: Path,
     input_path: Path,
     samples_file: Path | None,
     ref_fasta: Path,
     chromosomes: str,
     chunk_mb: int,
     padding: int,
-    output_dir: Path,
-    settings: GlnexusSettings,
-    today: dt.date | None = None,
+    sample_ids: list[str] | None = None,
 ) -> Path:
-    """Validate everything and write the analysis folder. Submits nothing."""
+    """`beacon glnexus prepare`: BU-ISCIII service layout with the GLnexus lablogs.
+
+    Writes ANALYSIS/samples_id.txt, ANALYSIS/lablog_glnexus (mv ANALYSIS01_GLNEXUS
+    to its dated name) and ANALYSIS/ANALYSIS01_GLNEXUS/lablog, which writes the
+    Slurm scripts when it is run inside the dated folder. Returns the template folder.
+    """
+    fai = Path(f"{ref_fasta}.fai")
+    if not fai.is_file():
+        raise GlnexusError(f"Reference index not found: {fai}")
+    make_chunks(read_fai(fai), parse_chromosomes(chromosomes), chunk_mb, padding)
+    gvcf_dir, _, found = find_gvcfs(input_path, samples_file)
+    sample_ids = sample_ids or found
+
+    analysis = service_dir.resolve() / "ANALYSIS"
+    template = analysis / ANALYSIS_TEMPLATE
+    if template.exists() or (analysis / "lablog_glnexus").exists():
+        raise GlnexusError(
+            f"{analysis} already has the GLnexus lablogs: run bash lablog_glnexus there"
+        )
+    for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
+        (service_dir / folder).mkdir(parents=True, exist_ok=True)
+    _write_once(analysis / "samples_id.txt", "".join(f"{s}\n" for s in sample_ids))
+    template.mkdir()
+    values = {
+        "VERSION": __version__,
+        "ENV": sys.prefix,
+        "INPUT": shlex.quote(str(gvcf_dir if input_path.is_dir() else input_path.resolve())),
+        "REF_FASTA": shlex.quote(str(ref_fasta.resolve())),
+        "CHROMOSOMES": shlex.quote(chromosomes),
+        "CHUNK_MB": str(chunk_mb),
+        "PADDING": str(padding),
+    }
+    (analysis / "lablog_glnexus").write_text(
+        render_template("lablog_glnexus", values), encoding="utf-8"
+    )
+    (template / "lablog").write_text(render_template("glnexus_lablog", values), encoding="utf-8")
+    log.info("GLnexus: %d samples, lablogs in %s", len(sample_ids), analysis)
+    return template
+
+
+def write_scripts(
+    *,
+    analysis_dir: Path,
+    input_path: Path,
+    samples_file: Path | None,
+    ref_fasta: Path,
+    chromosomes: str,
+    chunk_mb: int,
+    padding: int,
+    settings: GlnexusSettings,
+) -> Path:
+    """`beacon glnexus scripts` (run by the lablog): chunks.bed and the Slurm scripts.
+
+    Writes into analysis_dir, the dated GLnexus folder. Submits nothing.
+    """
+    analysis_dir = analysis_dir.resolve()
+    if (analysis_dir / "_01_glnexus.sh").exists():
+        raise GlnexusError(
+            f"{analysis_dir} already has its scripts. To resume run _01_glnexus.sh; "
+            "to generate them again remove them first."
+        )
+    if re.search(r"\s", str(analysis_dir)):
+        raise GlnexusError(f"The analysis path must not contain spaces: {analysis_dir}")
     for label, path in (
         ("GLnexus image", settings.glnexus_image),
         ("bcftools image", settings.bcftools_image),
@@ -382,7 +465,7 @@ def prepare_analysis(
         if not path.is_file():
             raise GlnexusError(f"{label} not found: {path}")
     if not settings.tmp_dir.is_dir():
-        raise GlnexusError(f"TMP folder not found: {settings.tmp_dir} (set --tmp-dir)")
+        raise GlnexusError(f"TMP folder not found: {settings.tmp_dir}")
     fai = Path(f"{ref_fasta}.fai")
     if not fai.is_file():
         raise GlnexusError(f"Reference index not found: {fai}")
@@ -393,18 +476,9 @@ def prepare_analysis(
         log.warning("Only one gVCF: the joint VCF will have a single sample")
     notes = check_resources(settings, chunk_mb, padding, len(sample_ids), len(chunks))
 
-    date = (today or dt.date.today()).strftime("%Y%m%d")
-    analysis_dir = output_dir.resolve() / f"{date}_ANALYSIS01_GLNEXUS"
-    if analysis_dir.exists():
-        raise GlnexusError(
-            f"{analysis_dir} already exists. To resume it run its _01_glnexus.sh; "
-            "to start again remove it first."
-        )
-    if re.search(r"\s", str(analysis_dir)):
-        raise GlnexusError(f"The analysis path must not contain spaces: {analysis_dir}")
-    (analysis_dir / "chunks").mkdir(parents=True)
-    (analysis_dir / "logs").mkdir()
-
+    date = _folder_date(analysis_dir)
+    (analysis_dir / "chunks").mkdir(exist_ok=True)
+    (analysis_dir / "logs").mkdir(exist_ok=True)
     (analysis_dir / "chunks.bed").write_text(
         "".join(chunk.bed_line() for chunk in chunks), encoding="utf-8"
     )
@@ -463,8 +537,7 @@ def prepare_analysis(
     for note in notes:
         log.info(note)
     log.info("Samples: %d gVCFs from %s", len(sample_ids), gvcf_dir)
-    log.info("Ready: %s", analysis_dir)
-    log.info("Next: bash %s", analysis_dir / "_01_glnexus.sh")
+    log.info("Scripts ready in %s: bash _01_glnexus.sh", analysis_dir)
     return analysis_dir
 
 
@@ -501,6 +574,7 @@ __all__ = [
     "find_gvcfs",
     "make_chunks",
     "parse_chromosomes",
-    "prepare_analysis",
+    "setup_service",
+    "write_scripts",
     "settings_from_values",
 ]

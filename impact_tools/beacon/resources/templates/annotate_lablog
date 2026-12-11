@@ -1,0 +1,9 @@
+# lablog (impact-tools {{VERSION}} beacon annotate-sites)
+# Run inside the dated ANALYSIS03_ANNOTATION folder: writes chunks.tsv and the Slurm
+# scripts (annotate.sbatch, _01_annotation.sh, _02_status_annotation.sh).
+# Then: bash _01_annotation.sh
+# Tool paths and Slurm resources: ../../DOC/impact_tools_beacon.json (edit before running).
+# Needs impact-tools: micromamba activate {{ENV}}
+{{INPUT_LINES}}impact-tools --config-file ../../DOC/impact_tools_beacon.json beacon annotate-sites scripts \
+    --input {{INPUT}} \
+    {{OPTIONS}}
