@@ -109,11 +109,15 @@ def _vcf_index(path: Path) -> Path | None:
     return None
 
 
-def find_input_vcfs(input_path: Path) -> tuple[list[InputVcf], Path | None]:
+def find_input_vcfs(
+    input_path: Path, pending: bool = False
+) -> tuple[list[InputVcf], Path | None]:
     """Return the input VCFs in order, plus the chunk BED when there is one.
 
     Accepts a `beacon glnexus` analysis folder (chunks.bed + chunks/, every chunk
-    finished), any folder with *.vcf.gz, or a single VCF.
+    finished), any folder with *.vcf.gz, or a single VCF. With pending=True (used
+    by beacon wgs) a glnexus folder whose chunks do not exist yet is accepted:
+    the tasks check their chunk when they run.
     """
     bed = None
     if input_path.is_dir() and (input_path / "chunks.bed").is_file():
@@ -122,12 +126,16 @@ def find_input_vcfs(input_path: Path) -> tuple[list[InputVcf], Path | None]:
         unfinished = [
             name for name in names if not (input_path / "chunks" / f"{name}.done").is_file()
         ]
-        if unfinished:
+        if unfinished and not pending:
             raise PgxError(
                 f"{len(unfinished)} GLnexus chunk(s) not finished in {input_path}: "
                 + ", ".join(unfinished[:20])
             )
         vcfs = [InputVcf(name, input_path / "chunks" / f"{name}.vcf.gz") for name in names]
+        if pending:
+            return [InputVcf(v.name, v.path.absolute()) for v in vcfs], bed
+    elif pending:
+        raise PgxError(f"Only a beacon glnexus folder can be prepared before it finishes: {input_path}")
     elif input_path.is_dir():
         paths = sorted(input_path.glob("*.vcf.gz"), key=lambda p: _natural_key(p.name))
         if not paths:
@@ -366,8 +374,13 @@ def prepare_analysis(
     output_dir: Path,
     settings: PgxSettings,
     today: dt.date | None = None,
+    pending_input: bool = False,
 ) -> Path:
-    """Validate everything and write the analysis folder. Submits nothing."""
+    """Validate everything and write the analysis folder. Submits nothing.
+
+    pending_input (beacon wgs): the input is a beacon glnexus folder that has not
+    finished; the samples are checked against its samples_id.txt.
+    """
     if not (run_af or run_pypgx):
         raise PgxError("--no-af and --no-pypgx together leave nothing to run")
     if not _SAFE_NAME_RE.match(prefix):
@@ -401,13 +414,18 @@ def prepare_analysis(
     if run_af and not (ref_fasta.is_file() and fai.is_file()):
         raise PgxError(f"Reference or .fai not found: {ref_fasta}")
 
-    vcfs, chunk_bed = find_input_vcfs(input_path)
+    vcfs, chunk_bed = find_input_vcfs(input_path, pending=pending_input)
     samples = parse_samples_tsv(samples_tsv)
-    in_vcf = vcf_samples(bcftools, vcfs[0].path)
+    if pending_input:
+        source = input_path / "samples_id.txt"
+        in_vcf = [line for line in source.read_text().splitlines() if line]
+    else:
+        source = vcfs[0].path
+        in_vcf = vcf_samples(bcftools, source)
     extra = [s.sample_id for s in samples if s.sample_id not in set(in_vcf)]
     if extra:
         raise PgxError(
-            f"{len(extra)} sample(s) of {samples_tsv} are not in {vcfs[0].path.name}: "
+            f"{len(extra)} sample(s) of {samples_tsv} are not in {source.name}: "
             + ", ".join(extra[:20])
         )
     subset = len(samples) < len(in_vcf)
@@ -553,6 +571,7 @@ def prepare_analysis(
             "prefix": prefix,
             "run_af": run_af,
             "run_pypgx": run_pypgx,
+            "pending_input": pending_input,
             "pgx_pilot_dir": str(pgx_dir),
             "pgx_pilot_version": checkout_version(pgx_dir),
             "pgx_env": str(env),

@@ -26,6 +26,7 @@ logs:
     beacon_glnexus: /impact_data/logs/impact-tools/beacon/glnexus
     beacon_pgx: /impact_data/logs/impact-tools/beacon/pgx
     beacon_annotate_sites: /impact_data/logs/impact-tools/beacon/annotate-sites
+    beacon_wgs: /impact_data/logs/impact-tools/beacon/wgs
     beacon_ingest_dataset: /impact_data/logs/impact-tools/beacon/ingest-dataset
     beacon_ingest_variants: /impact_data/logs/impact-tools/beacon/ingest-variants
 

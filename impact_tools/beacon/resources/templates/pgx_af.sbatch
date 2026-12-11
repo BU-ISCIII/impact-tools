@@ -25,6 +25,7 @@ export PYTHONPATH="$PGX_DIR"
 read -r name vcf < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "$ANALYSIS_DIR/af/chunks.tsv")
 wd="$ANALYSIS_DIR/af/chunks/$name"
 rm -f "$wd/done"
+[ -s "$vcf.tbi" ] || [ -s "$vcf.csi" ] || { echo "ERROR: input VCF not ready (GLnexus chunk not finished?): $vcf" >&2; exit 1; }
 echo "PGx AF $name: $vcf, $(hostname)"
 start=$(date +%s)
 

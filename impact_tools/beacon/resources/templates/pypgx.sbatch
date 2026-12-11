@@ -32,6 +32,7 @@ if [ ! -s "$input_vcf.tbi" ]; then
     pieces="$wd/input/pieces"
     rm -rf "$pieces" && mkdir -p "$pieces"
     while read -r name vcf; do
+        [ -s "$vcf.tbi" ] || [ -s "$vcf.csi" ] || { echo "ERROR: input VCF not ready (GLnexus chunk not finished?): $vcf" >&2; exit 1; }
         bcftools view --threads "$CPUS" -R "$wd/input/genes.bed" --regions-overlap 1 \
             -S "$ANALYSIS_DIR/samples_id.txt" -O b -o "$pieces/$name.bcf" --write-index "$vcf"
         echo "$pieces/$name.bcf" >> "$pieces/pieces.list"

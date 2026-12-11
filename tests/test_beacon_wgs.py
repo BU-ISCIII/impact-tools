@@ -1,203 +1,200 @@
-"""Regression tests for the WGS orchestration and its resume path."""
+"""Tests for beacon wgs prepare: the three folders, rollback and the submit chain."""
 
+import datetime as dt
 import json
+import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from click.testing import CliRunner
+from impact_tools.beacon import annotate_sites, glnexus, pgx, wgs
 
-from impact_tools.beacon import wgs
+PATCHED = 'df = pd.read_csv(input_tsv, sep="\\t", dtype=str)\n'
 
 
-class WgsTests(unittest.TestCase):
+def _executable(path: Path, text: str) -> None:
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+class WgsFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.workspace = self.root / "work"
-        self.ref = self.root / "original.fa"
-        self.ref.write_text(">chr1\n" + "a" * 25 + "\n")
-        Path(f"{self.ref}.fai").write_text("chr1\t25\t6\t25\t26\n")
-        self.vcf = self.root / "one.g.vcf.gz"
-        self.vcf.write_bytes(b"fixture")
-        Path(f"{self.vcf}.tbi").write_text("index")
-        (self.root / "gvcfs.tsv").write_text(f"S1\t{self.vcf}\n")
-        (self.root / "samples.tsv").write_text(
-            "sample_id\tsex\tcountry_code\nS1\tF\tES\n"
+        root = self.root = Path(tmp.name)
+        self.service = root / "SERVICE"
+        for folder in ("RAW", "ANALYSIS", "TMP", "REFERENCES"):
+            (self.service / folder).mkdir(parents=True)
+        for sample in ("001", "002", "003"):
+            gvcf = self.service / "RAW" / f"{sample}.hard-filtered.gvcf.gz"
+            gvcf.write_text("x")
+            Path(f"{gvcf}.tbi").write_text("x")
+        self.samples = root / "samples.tsv"
+        self.samples.write_text("sample_id\tsex\tcountry_code\n001\tM\tES\n002\tF\tES\n")
+        self.ref = self.service / "REFERENCES" / "hg38.fa"
+        self.ref.write_text(">chr21\nN\n")
+        Path(f"{self.ref}.fai").write_text("chr21\t46709983\t7\t60\t61\nchrX\t15000000\t1\t60\t61\n")
+        for image in ("glnexus.sif", "bcftools.img"):
+            (root / image).write_text("x")
+
+        checkout = self.checkout = root / "pgx_pilot_v0.2.2"
+        (checkout / "resources").mkdir(parents=True)
+        (checkout / "scripts").mkdir()
+        (checkout / "config.yaml").write_text('input_vcf: "x"\nsample_info: "x"\noutput_prefix: "x"\n')
+        (checkout / "Snakefile").write_text("")
+        (checkout / "Snakefile.pypgx").write_text('PYPGX_VERSION = "0.27.0"\n')
+        (checkout / "resources" / "ploidy_rules.txt").write_text("")
+        (checkout / "resources" / "target_genes.txt").write_text("GENE1\n")
+        for script in pgx.PATCHED_SCRIPTS:
+            (checkout / "scripts" / script).write_text(PATCHED)
+        pgx_env = self.pgx_env = root / "pgx_env"
+        (pgx_env / "bin").mkdir(parents=True)
+        for tool in ("bcftools", "snakemake"):
+            _executable(pgx_env / "bin" / tool, "#!/bin/bash\n")
+        _executable(pgx_env / "bin" / "pypgx", "#!/bin/bash\nprintf 'chrX\\t12000000\\t12100000\\tGENE1\\n'\n")
+        self.bundle = root / "pypgx-bundle"
+        (self.bundle / "1kgp").mkdir(parents=True)
+
+        snpeff = self.snpeff_env = root / "snpeff_v5.4"
+        (snpeff / "bin").mkdir(parents=True)
+        (snpeff / "share" / "snpeff-5.4.0a-0").mkdir(parents=True)
+        (snpeff / "share" / "snpeff-5.4.0a-0" / "snpEff.config").write_text("")
+        _executable(snpeff / "bin" / "snpEff", "#!/bin/bash\n")
+        self.snpeff_data = root / "snpeff-5.4"
+        (self.snpeff_data / "GRCh38.p14").mkdir(parents=True)
+        (self.snpeff_data / "GRCh38.p14" / "snpEffectPredictor.bin").write_text("x")
+
+    def prepare(self, **changes):
+        arguments = dict(
+            gvcf_dir=self.service / "RAW",
+            samples_tsv=self.samples,
+            ref_fasta=self.ref,
+            chromosomes="chr21,chrX",
+            chunk_mb=10,
+            padding=5000,
+            prefix="wgs100",
+            run_pypgx=True,
+            concat=False,
+            output_dir=self.service / "ANALYSIS",
+            glnexus_settings=glnexus.settings_from_values({
+                "glnexus_image": self.root / "glnexus.sif",
+                "bcftools_image": self.root / "bcftools.img",
+                "tmp_dir": self.service / "TMP",
+                "partition": "short_idx", "time": "12:00:00", "cpus": 10, "mem_gb": 120,
+                "glnexus_mem_gb": 110, "max_parallel": 30, "gb_per_mb_per_sample": 0.003,
+            }),
+            pgx_settings=pgx.settings_from_values({
+                "pgx_pilot_dir": self.checkout, "pgx_env": str(self.pgx_env),
+                "pypgx_bundle": self.bundle,
+            }),
+            annotate_settings=annotate_sites.settings_from_values({
+                "snpeff_env": self.snpeff_env, "snpeff_data": self.snpeff_data,
+                "genome": "GRCh38.p14", "bcftools_image": self.root / "bcftools.img",
+            }),
+            today=dt.date(2026, 12, 11),
         )
-        for path in ("pgx.sif", "glnexus.sif", "snpeff.config"):
-            (self.root / path).touch()
-        (self.root / "demo").mkdir()
-        (self.root / "demo" / "snpEffectPredictor.bin").touch()
+        arguments.update(changes)
+        return wgs.prepare(**arguments)
 
-    def prepare(self):
-        result = CliRunner().invoke(
-            wgs.cli,
-            [
-                "prepare",
-                "--samples-tsv",
-                str(self.root / "samples.tsv"),
-                "--gvcf-list",
-                str(self.root / "gvcfs.tsv"),
-                "--ref-fasta",
-                str(self.ref),
-                "--glnexus-image",
-                str(self.root / "glnexus.sif"),
-                "--glnexus-config",
-                "gatk",
-                "--pgx-image",
-                str(self.root / "pgx.sif"),
-                "--snpeff-config",
-                str(self.root / "snpeff.config"),
-                "--snpeff-data",
-                str(self.root),
-                "--genome",
-                "demo",
-                "--prefix",
-                "cohort",
-                "--scratch-dir",
-                str(self.root),
-                "--output-dir",
-                str(self.workspace),
-                "--chromosome",
-                "chr1",
-                "--chunk-size",
-                "10",
-                "--padding",
-                "3",
-            ],
-        )
-        if result.exception:
-            raise result.exception
-        for path in self.workspace.glob("*.sbatch"):
-            subprocess.run(["bash", "-n", str(path)], check=True)
-        return wgs._plan(self.workspace)
 
-    def publish_reference(self):
-        result = wgs._reference(self.workspace)
-        result.parent.mkdir()
-        result.write_text(self.ref.read_text().upper().replace("CHR1", "chr1"))
-        Path(f"{result}.fai").write_text(Path(f"{self.ref}.fai").read_text())
-        (result.parent / "COMPLETED").touch()
-
-    def test_prepare_tiles_reference_without_losing_last_base(self):
-        plan = self.prepare()
+class PrepareTests(WgsFixture):
+    def test_prepares_the_three_steps_before_anything_runs(self):
+        folders = self.prepare()
         self.assertEqual(
-            (self.workspace / "chunks.bed").read_text().splitlines(),
-            [
-                "chr1\t0\t10\tchr1_001\t0\t13",
-                "chr1\t10\t20\tchr1_002\t7\t23",
-                "chr1\t20\t25\tchr1_003\t17\t25",
-            ],
+            [folder.name for folder in folders],
+            ["20261211_ANALYSIS01_GLNEXUS", "20261211_ANALYSIS02_PGX", "20261211_ANALYSIS03_ANNOTATION"],
         )
-        self.assertEqual([sample["sample_id"] for sample in plan["samples"]], ["S1"])
+        gl, px, an = folders
+        # GLnexus genotypes exactly the samples of the sheet, so PGx needs no subset
+        self.assertEqual((gl / "samples_id.txt").read_text(), "001\n002\n")
+        self.assertIn("SUBSET=no", (px / "pgx_af.sbatch").read_text())
+        names = [line.split("\t")[3] for line in (gl / "chunks.bed").read_text().splitlines()]
+        self.assertEqual([l.split("\t")[0] for l in (px / "af" / "chunks.tsv").read_text().splitlines()], names)
+        self.assertEqual([l.split("\t")[0] for l in (an / "chunks.tsv").read_text().splitlines()], names)
+        self.assertEqual(  # PyPGx only reads the chunk holding GENE1 (chrX 12 Mb)
+            (px / "pypgx" / "input" / "vcfs_with_genes.tsv").read_text().split("\t")[0], "chrX_002"
+        )
+        self.assertTrue(json.loads((px / "pgx_metrics.json").read_text())["config"]["pending_input"])
+        for script in (wgs.SUBMIT_SCRIPT, wgs.STATUS_SCRIPT):
+            subprocess.run(["bash", "-n", str(self.service / "ANALYSIS" / script)], check=True)
+        with self.assertRaisesRegex(wgs.WgsError, "already has a wgs run"):
+            self.prepare()
 
-    def test_submit_schedules_reference_through_concat_from_login(self):
+    def test_a_failing_step_removes_the_folders_created(self):
+        bad = pgx.settings_from_values({
+            "pgx_pilot_dir": self.checkout, "pgx_env": str(self.pgx_env),
+            "pypgx_bundle": self.root / "absent",
+        })
+        with self.assertRaisesRegex(pgx.PgxError, "PyPGx bundle"):
+            self.prepare(pgx_settings=bad)
+        self.assertEqual(sorted(p.name for p in (self.service / "ANALYSIS").iterdir()), [])
+
+    def test_unknown_sample_fails_before_any_folder(self):
+        self.samples.write_text("001\tM\tES\n999\tF\tES\n")
+        with self.assertRaisesRegex(glnexus.GlnexusError, "999"):
+            self.prepare()
+        self.assertEqual(list((self.service / "ANALYSIS").iterdir()), [])
+
+
+class SubmitChainTests(WgsFixture):
+    def test_each_step_waits_for_the_previous_one(self):
         self.prepare()
-        with patch.object(
-            wgs.subprocess,
-            "check_output",
-            side_effect=[f"{job}\n" for job in range(101, 106)],
-        ) as mock:
-            result = CliRunner().invoke(
-                wgs.cli, ["submit", str(self.workspace), "--partition", "middle_idx"]
-            )
-        self.assertEqual(result.exit_code, 0, result.output)
-        args = [call.args[0] for call in mock.call_args_list]
-        self.assertEqual(
-            [Path(cmd[-1]).stem for cmd in args],
-            [
-                "reference",
-                "preprocess",
-                "prepare_annotation",
-                "annotate",
-                "concat",
-            ],
-        )
-        self.assertIn("--array=1,2,3%8", args[1])
-        self.assertIn("--array=1-3%8", args[3])
-        for job, cmd in zip(range(101, 105), args[1:]):
-            self.assertIn(f"--dependency=afterok:{job}", cmd)
-            self.assertIn("--kill-on-invalid-dep=yes", cmd)
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        counter = self.root / "counter"
+        counter.write_text("100")
+        _executable(stubs / "sbatch", f"""#!/bin/bash
+n=$(( $(cat {counter}) + 1 )); echo $n > {counter}
+echo "$n $*" >> {self.root / "sbatch.log"}
+echo $n
+""")
+        _executable(stubs / "squeue", "#!/bin/bash\n")
+        env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
+        result = subprocess.run(["bash", str(self.service / "ANALYSIS" / wgs.SUBMIT_SCRIPT)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = {
+            line.split()[-1]: line
+            for line in (self.root / "sbatch.log").read_text().splitlines()
+        }
+        self.assertNotIn("--dependency", calls["glnexus.sbatch"])
+        self.assertTrue(calls["glnexus.sbatch"].startswith("101 "))
+        self.assertIn("--dependency=afterok:101", calls["pgx_af.sbatch"])
+        self.assertIn("--dependency=afterok:101", calls["pypgx.sbatch"])
+        self.assertIn("--dependency=afterok:102", calls["annotate.sbatch"])  # waits for AF/QC only
+        self.assertNotIn("JOB ", result.stdout)
+        self.assertIn("== Annotation", result.stdout)
 
-    def test_resume_reuses_joint_vcf_if_pgx_fails(self):
+    def test_finished_steps_submit_without_dependency(self):
+        gl, px, _ = self.prepare()
+        for name in (line.split("\t")[3] for line in (gl / "chunks.bed").read_text().splitlines()):
+            (gl / "chunks" / f"{name}.done").write_text(f"{name}\t1\t1\n")
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        _executable(stubs / "sbatch", f'#!/bin/bash\necho "$*" >> {self.root / "sbatch.log"}\necho 7\n')
+        _executable(stubs / "squeue", "#!/bin/bash\n")
+        env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
+        result = subprocess.run(["bash", str(self.service / "ANALYSIS" / wgs.SUBMIT_SCRIPT)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.root / "sbatch.log").read_text()
+        self.assertIn("All chunks are done.", result.stdout)
+        self.assertRegex(log.splitlines()[0], r"^--parsable --array=\S+ pgx_af.sbatch$")
+        self.assertTrue(re.search(r"--dependency=afterok:7 .*annotate.sbatch", log))
+
+    def test_status_script_runs(self):
         self.prepare()
-        self.publish_reference()
-
-        def index(path):
-            path.write_text("test data")
-            Path(f"{path}.tbi").write_text("test index")
-
-        def genotype(plan, interval, batch):
-            index(batch.joint_vcf_path)
-
-        def core(batch, bcf):
-            index(batch.workspace / "data" / f"{batch.release_id}.core.vcf.gz")
-
-        def pgx_run(args, **kwargs):
-            directory = kwargs["cwd"]
-            self.assertEqual(
-                (directory / "resources" / "core.bed").read_text(), "chr1\t0\t10\n"
-            )
-            self.assertIn("prepared_ref:", (directory / "config.yaml").read_text())
-            for kind in ("sites.all", "sites.pass", "full_sample_data"):
-                index(directory / "results" / f"cohort_chr1_001.{kind}.vcf.gz")
-
-        with (
-            patch.object(wgs, "_genotype", side_effect=genotype) as genotyper,
-            patch.object(wgs, "_core_vcf", side_effect=core),
-            patch.object(
-                wgs.subprocess,
-                "run",
-                side_effect=subprocess.CalledProcessError(1, ["snakemake"]),
-            ),
-            self.assertRaises(subprocess.CalledProcessError),
-        ):
-            wgs.preprocess_chunk(self.workspace, 1)
-        genotyper.assert_called_once()
-
-        with (
-            patch.object(wgs, "_genotype") as genotyper,
-            patch.object(wgs, "_core_vcf", side_effect=core),
-            patch.object(wgs.subprocess, "run", side_effect=pgx_run),
-            patch.object(
-                wgs.subprocess,
-                "check_output",
-                side_effect=["S1\n", "2\n", "1\n", "2\n"],
-            ),
-        ):
-            wgs.preprocess_chunk(self.workspace, 1)
-        genotyper.assert_not_called()
-        directory = self.workspace / "pgx-chunks" / "chr1_001"
-        self.assertEqual((directory / "done").read_text().split()[2:], ["2", "1"])
-        self.assertFalse((directory / "data" / "cohort_chr1_001.joint.vcf.gz").exists())
-        self.assertTrue((directory / "data" / "cohort_chr1_001.core.vcf.gz").is_file())
-        with self.assertRaises(FileNotFoundError):
-            wgs.prepare_annotation(self.workspace)
-
-    def test_prepare_annotation_handoff_uses_pass_counts(self):
-        plan = self.prepare()
-        for row in plan["intervals"]:
-            name = row["name"]
-            path = self.workspace / "pgx-chunks" / name
-            (path / "results").mkdir(parents=True)
-            vcf = path / "results" / f"cohort_{name}.sites.pass.vcf.gz"
-            vcf.write_text("fixture")
-            Path(f"{vcf}.tbi").write_text("index")
-            (path / "done").write_text(f"{name}\t10\t3\t2\n")
-        wgs.prepare_annotation(self.workspace)
-        payload = json.loads((self.workspace / "annotation" / "plan.json").read_text())
-        self.assertEqual([row["records"] for row in payload["chunks"]], [2, 2, 2])
-        self.assertTrue(
-            all(row["vcf"].endswith(".sites.pass.vcf.gz") for row in payload["chunks"])
-        )
-
-    def test_rejects_unknown_chromosome(self):
-        with self.assertRaisesRegex(ValueError, "chromosome"):
-            wgs.make_intervals(Path(f"{self.ref}.fai"), ("chr2",), 10, 3)
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        _executable(stubs / "squeue", "#!/bin/bash\n")
+        env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
+        result = subprocess.run(["bash", str(self.service / "ANALYSIS" / wgs.STATUS_SCRIPT)],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for line in ("chunks done: 0 / ", "AF/QC chunks done: 0 / ", "Annotation chunks done: 0 / "):
+            self.assertIn(line, result.stdout)
 
 
 if __name__ == "__main__":

@@ -1564,7 +1564,89 @@ def annotate_sites_cmd(
         raise click.ClickException(str(exc)) from exc
 
 
-beacon.add_command(beacon_wgs.cli)
+@beacon.group("wgs")
+def beacon_wgs_group() -> None:
+    """Whole WGS chain: GLnexus -> PGx (AF/QC + PyPGx) -> SnpEff annotation."""
+
+
+@beacon_wgs_group.command("prepare")
+@click.option(
+    "-i", "--input", "input_path",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    required=True,
+    help="Folder with <sample>.hard-filtered.gvcf.gz (+ .tbi).",
+)
+@click.option(
+    "--samples-tsv",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    required=True,
+    help="sample_id <TAB> sex (M/F) <TAB> country_code: the samples genotyped and analysed.",
+)
+@click.option("--ref-fasta", type=click.Path(path_type=Path, dir_okay=False), default=None,
+              help="Reference the gVCFs were called against. Default: beacon.glnexus.ref_fasta.")
+@click.option("--chromosomes", default=None, help="As in beacon glnexus, e.g. 'chr1-chr22,chrX,chrY'.")
+@click.option("--chunk-mb", type=click.IntRange(min=1), default=None, help="Chunk size in Mb.")
+@click.option("--padding", type=click.IntRange(min=0), default=None, help="bp genotyped on each side of a chunk.")
+@click.option("--prefix", default="pgx", show_default=True, help="Prefix of the PGx outputs.")
+@click.option("--no-pypgx", is_flag=True, help="Do not run the PyPGx workflow.")
+@click.option("--concat", is_flag=True, help="Also join the annotated chunks into one VCF.")
+@click.option(
+    "-o", "--output-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="ANALYSIS folder of the service. Default: current folder.",
+)
+@click.pass_context
+def beacon_wgs_prepare_cmd(
+    ctx: click.Context,
+    input_path: Path,
+    samples_tsv: Path,
+    ref_fasta: Path | None,
+    chromosomes: str | None,
+    chunk_mb: int | None,
+    padding: int | None,
+    prefix: str,
+    no_pypgx: bool,
+    concat: bool,
+    output_dir: Path | None,
+) -> None:
+    """Prepare GLnexus, PGx and annotation at once (writes the folders and _01_wgs.sh, submits nothing)."""
+    configure_module_logging(ctx, "beacon_wgs")
+    configuration = ctx.obj["configuration"]
+    gl_conf = get_config_value(configuration, "beacon.glnexus", {}) or {}
+    pgx_conf = get_config_value(configuration, "beacon.pgx", {}) or {}
+    ann_conf = get_config_value(configuration, "beacon.annotate", {}) or {}
+    output_dir = (output_dir or Path.cwd()).expanduser().resolve()
+    ref = ref_fasta or gl_conf.get("ref_fasta") or pgx_conf.get("ref_fasta")
+    try:
+        if ref is None:
+            raise beacon_wgs.WgsError("Missing --ref-fasta (or beacon.glnexus.ref_fasta)")
+        beacon_wgs.prepare(
+            gvcf_dir=input_path.expanduser().resolve(),
+            samples_tsv=samples_tsv.expanduser().resolve(),
+            ref_fasta=Path(ref).expanduser().resolve(),
+            chromosomes=chromosomes or gl_conf.get("chromosomes"),
+            chunk_mb=int(chunk_mb if chunk_mb is not None else gl_conf.get("chunk_mb")),
+            padding=int(padding if padding is not None else gl_conf.get("padding")),
+            prefix=prefix,
+            run_pypgx=not no_pypgx,
+            concat=concat,
+            output_dir=output_dir,
+            glnexus_settings=beacon_glnexus.settings_from_values(
+                {**gl_conf, "tmp_dir": gl_conf.get("tmp_dir") or output_dir.parent / "TMP"}
+            ),
+            pgx_settings=beacon_pgx.settings_from_values(pgx_conf),
+            annotate_settings=beacon_annotate_sites.settings_from_values(ann_conf),
+        )
+    except (
+        beacon_wgs.WgsError,
+        beacon_glnexus.GlnexusError,
+        beacon_pgx.PgxError,
+        beacon_annotate_sites.AnnotateError,
+        OSError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @beacon.command("glnexus")
