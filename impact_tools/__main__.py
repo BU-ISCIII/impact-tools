@@ -1500,7 +1500,70 @@ def liftover_cmd(
                 base_dir / "liftover", sample_ids
             )
 
-beacon.add_command(beacon_annotate_sites.cli)
+@beacon.command("annotate-sites")
+@click.option(
+    "-i", "--input", "input_path",
+    type=click.Path(path_type=Path, exists=True),
+    required=True,
+    help="beacon pgx analysis folder, a folder with sites-only *.vcf.gz (+ index), "
+         "or a single sites-only VCF.",
+)
+@click.option(
+    "--kind", type=click.Choice(beacon_annotate_sites.KINDS), default="sites.pass",
+    show_default=True, help="Which PGx output to annotate (beacon pgx input only).",
+)
+@click.option("--concat", is_flag=True,
+              help="Also join the annotated chunks into one VCF (the Beacon can ingest the chunks).")
+@click.option(
+    "-o", "--output-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="ANALYSIS folder where <DATE>_ANALYSIS03_ANNOTATION is created. Default: current folder.",
+)
+@click.option("--snpeff-env", type=click.Path(path_type=Path, file_okay=False), default=None,
+              help="micromamba environment with snpEff.")
+@click.option("--snpeff-data", type=click.Path(path_type=Path, file_okay=False), default=None,
+              help="SnpEff data folder (-dataDir) with the genome database.")
+@click.option("--genome", default=None, help="SnpEff genome database, e.g. GRCh38.p14.")
+@click.option("--bcftools-image", type=click.Path(path_type=Path, dir_okay=False), default=None)
+@click.pass_context
+def annotate_sites_cmd(
+    ctx: click.Context,
+    input_path: Path,
+    kind: str,
+    concat: bool,
+    output_dir: Path | None,
+    snpeff_env: Path | None,
+    snpeff_data: Path | None,
+    genome: str | None,
+    bcftools_image: Path | None,
+) -> None:
+    """Prepare the SnpEff annotation of sites-only VCFs on Slurm (writes the analysis folder, submits nothing)."""
+    configure_module_logging(ctx, "beacon_annotate_sites")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.annotate", {}) or {}
+
+    def pick(cli_value, key):
+        return cli_value if cli_value is not None else conf.get(key)
+
+    values = {
+        **conf,
+        "snpeff_env": pick(snpeff_env, "snpeff_env"),
+        "snpeff_data": pick(snpeff_data, "snpeff_data"),
+        "genome": pick(genome, "genome"),
+        "bcftools_image": pick(bcftools_image, "bcftools_image"),
+    }
+    try:
+        beacon_annotate_sites.prepare_analysis(
+            input_path=input_path.expanduser().absolute(),
+            kind=kind,
+            concat=concat,
+            output_dir=(output_dir or Path.cwd()).expanduser().resolve(),
+            settings=beacon_annotate_sites.settings_from_values(values),
+        )
+    except (beacon_annotate_sites.AnnotateError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 beacon.add_command(beacon_wgs.cli)
 
 

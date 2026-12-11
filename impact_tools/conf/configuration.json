@@ -95,6 +95,26 @@
       "max_parallel": 30,
       "gb_per_mb_per_sample": 0.003
     },
+    "annotate": {
+      "snpeff_env": null,
+      "snpeff_config": null,
+      "snpeff_data": null,
+      "genome": "GRCh38.p14",
+      "java_heap": "8g",
+      "bcftools_image": null,
+      "module_load": null,
+      "partition": "short_idx",
+      "time": "04:00:00",
+      "cpus": 2,
+      "mem_gb": 12,
+      "max_parallel": 30,
+      "concat": {
+        "partition": "short_idx",
+        "time": "04:00:00",
+        "cpus": 8,
+        "mem_gb": 12
+      }
+    },
     "pgx": {
       "pgx_pilot_dir": null,
       "pgx_env": null,

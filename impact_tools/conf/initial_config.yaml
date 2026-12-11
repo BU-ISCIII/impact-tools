@@ -25,6 +25,7 @@ logs:
     beacon_liftover: /impact_data/logs/impact-tools/beacon/liftover
     beacon_glnexus: /impact_data/logs/impact-tools/beacon/glnexus
     beacon_pgx: /impact_data/logs/impact-tools/beacon/pgx
+    beacon_annotate_sites: /impact_data/logs/impact-tools/beacon/annotate-sites
     beacon_ingest_dataset: /impact_data/logs/impact-tools/beacon/ingest-dataset
     beacon_ingest_variants: /impact_data/logs/impact-tools/beacon/ingest-variants
 
@@ -223,6 +224,33 @@ beacon:
     max_parallel: 30
     # TMP per Mb of region and sample (2.5 GB/Mb measured with 833 samples).
     gb_per_mb_per_sample: 0.003
+
+  annotate:
+    # `impact-tools beacon annotate-sites`: SnpEff annotation of the PGx sites on Slurm.
+    # micromamba environment with snpEff (its bin/snpEff wrapper accepts -Xmx).
+    snpeff_env: null
+    # null = the snpEff.config shipped in the environment (share/snpeff-*/).
+    snpeff_config: null
+    # SnpEff -dataDir with the genome database (<genome>/snpEffectPredictor.bin).
+    snpeff_data: null
+    genome: GRCh38.p14
+    java_heap: 8g
+    # Singularity image with bcftools (compress and index the annotated chunks).
+    bcftools_image: null
+    # Module loaded at the start of each task, e.g. singularity/3.7.1. null = none.
+    module_load: null
+    # Slurm resources per chunk task.
+    partition: short_idx
+    time: "04:00:00"
+    cpus: 2
+    mem_gb: 12
+    max_parallel: 30
+    # Optional concat of every chunk (--concat).
+    concat:
+      partition: short_idx
+      time: "04:00:00"
+      cpus: 8
+      mem_gb: 12
 
   pgx:
     # `impact-tools beacon pgx`: pgx_pilot AF/QC (Snakefile) and PyPGx
