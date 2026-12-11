@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 import time
 from datetime import datetime
@@ -1646,6 +1647,58 @@ def beacon_wgs_prepare_cmd(
         OSError,
         subprocess.CalledProcessError,
     ) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@beacon_wgs_group.command("finish")
+@click.argument("analysis_dir", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option(
+    "--transfer", "transfer_target", default=None, metavar="USER@HOST:/PATH",
+    help="Also rsync the latest RESULTS/*_entrega* (following its links) to this target.",
+)
+@click.option("--yes", is_flag=True, help="Delete the temporary files without asking.")
+@click.pass_context
+def beacon_wgs_finish_cmd(
+    ctx: click.Context, analysis_dir: Path, transfer_target: str | None, yes: bool
+) -> None:
+    """Close a finished wgs run: delete temporary work files and, optionally, transfer the delivery."""
+    configure_module_logging(ctx, "beacon_wgs")
+    analysis_dir = analysis_dir.expanduser().resolve()
+    try:
+        steps = beacon_wgs.read_steps(analysis_dir)
+        problems = beacon_wgs.unfinished(steps)
+        if problems:
+            raise beacon_wgs.WgsError(
+                "The run is not finished, nothing was deleted:\n  " + "\n  ".join(problems)
+            )
+        delivery = beacon_wgs.latest_delivery(analysis_dir) if transfer_target else None
+        beacon_wgs.refresh_reports(steps)
+
+        temporaries = beacon_wgs.temporaries(steps)
+        if temporaries:
+            total = sum(beacon_wgs._size(path) for path in temporaries)
+            for path in temporaries[:20]:
+                click.echo(f"  {path}")
+            if len(temporaries) > 20:
+                click.echo(f"  ... and {len(temporaries) - 20} more")
+            if yes or click.confirm(
+                f"Delete these {len(temporaries)} temporary item(s) ({total / 1024**3:.1f} GiB)?"
+            ):
+                for path in temporaries:
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                log.info("Deleted %d temporary item(s), %.1f GiB", len(temporaries), total / 1024**3)
+            else:
+                log.info("Temporary files kept")
+        else:
+            log.info("No temporary files to delete")
+
+        if delivery is not None:
+            beacon_wgs.run_transfer(delivery, transfer_target)
+            log.info("Transferred %s to %s", delivery.name, transfer_target)
+    except (beacon_wgs.WgsError, beacon_pgx.PgxError, OSError, subprocess.CalledProcessError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 

@@ -1,6 +1,7 @@
 """Tests for beacon wgs prepare: the three folders, rollback and the submit chain."""
 
 import datetime as dt
+import gzip
 import json
 import os
 import re
@@ -9,6 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from click.testing import CliRunner
+
+from impact_tools.__main__ import cli
 from impact_tools.beacon import annotate_sites, glnexus, pgx, wgs
 
 PATCHED = 'df = pd.read_csv(input_tsv, sep="\\t", dtype=str)\n'
@@ -195,6 +199,91 @@ echo $n
         self.assertEqual(result.returncode, 0, result.stderr)
         for line in ("chunks done: 0 / ", "AF/QC chunks done: 0 / ", "Annotation chunks done: 0 / "):
             self.assertIn(line, result.stdout)
+
+
+class FinishTests(WgsFixture):
+    def finished_run(self):
+        """A prepared run with every step finished and some leftovers."""
+        gl, px, an = self.prepare()
+        names = [line.split("\t")[3] for line in (gl / "chunks.bed").read_text().splitlines()]
+        (gl / "jobs.txt").write_text("501\n502\n")
+        for name in names:
+            (gl / "chunks" / f"{name}.vcf.gz").write_text("joint genotypes")
+            (gl / "chunks" / f"{name}.done").write_text(f"{name}\t60\t10\n")
+            (gl / "chunks" / f"{name}.timing.tsv").write_text(f"{name}\t2\ttotal\t60\t10\n")
+            chunk = px / "af" / "chunks" / name
+            (chunk / "results" / "temp").mkdir(parents=True)
+            (chunk / "results" / "temp" / "chr_map.txt").write_text("x" * 100)
+            (chunk / ".snakemake").mkdir()
+            (chunk / "results" / f"wgs100_{name}.full_sample_data.vcf.gz").write_text("keep")
+            (chunk / "done").write_text(f"{name}\t30\t10\t8\n")
+            out = an / "chunks" / name
+            out.mkdir(parents=True)
+            with gzip.open(out / f"{name}.annotated.vcf.gz", "wt") as handle:
+                handle.write("##fileformat=VCFv4.2\n")
+            (out / f"{name}.annotated.vcf.gz.tbi").write_text("x")
+            (out / "COMPLETED").touch()
+        (px / "pypgx" / "results" / "pgx").mkdir(parents=True)
+        for name in pgx.PYPGX_OUTPUTS:
+            (px / "pypgx" / "results" / "pgx" / f"{name}.csv").write_text("x")
+        (px / "pypgx" / "input" / "pieces").mkdir()
+        (px / "pypgx" / "done").write_text("pypgx\t100\t5\n")
+        tmp = self.service / "TMP"
+        (tmp / f"glnexus_{names[0]}_502" / "db").mkdir(parents=True)        # killed job of this run
+        (tmp / f"glnexus_{names[0]}_999" / "db").mkdir(parents=True)        # another analysis
+        return gl, px, an, names
+
+    def invoke(self, *args):
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"logs": {"default_outpath": str(self.root / "logs"),
+                                               "modules_outpath": {}}}))
+        return CliRunner().invoke(cli, ["--config-file", str(config), "beacon", "wgs", "finish",
+                                        str(self.service / "ANALYSIS"), *args])
+
+    def test_refuses_an_unfinished_run(self):
+        gl, px, an, names = self.finished_run()
+        (an / "chunks" / names[1] / "COMPLETED").unlink()
+        (px / "pypgx" / "done").unlink()
+        result = self.invoke("--yes")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Annotation: 1 chunk(s) without COMPLETED", result.output)
+        self.assertIn("PyPGx: not finished", result.output)
+        self.assertTrue((self.service / "TMP" / f"glnexus_{names[0]}_502").exists())
+
+    def test_deletes_only_temporaries_of_this_run(self):
+        gl, px, an, names = self.finished_run()
+        result = self.invoke("--yes")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertFalse((self.service / "TMP" / f"glnexus_{names[0]}_502").exists())
+        self.assertTrue((self.service / "TMP" / f"glnexus_{names[0]}_999").exists())
+        chunk = px / "af" / "chunks" / names[0]
+        self.assertFalse((chunk / "results" / "temp").exists() or (chunk / ".snakemake").exists())
+        self.assertFalse((px / "pypgx" / "input" / "pieces").exists())
+        # results are never deleted
+        self.assertTrue((gl / "chunks" / f"{names[0]}.vcf.gz").exists())
+        self.assertTrue((chunk / "results" / f"wgs100_{names[0]}.full_sample_data.vcf.gz").exists())
+        self.assertTrue((gl / "timing_glnexus.tsv").is_file())
+        self.assertEqual(json.loads((px / "pgx_metrics.json").read_text())["status"], "completed")
+
+    def test_results_lablog_and_transfer(self):
+        gl, px, an, names = self.finished_run()
+        results = self.service / "RESULTS"
+        lablog = results / wgs.RESULTS_LABLOG
+        self.assertIn("../../../ANALYSIS/*_ANALYSIS03_ANNOTATION/chunks/", lablog.read_text())
+        self.invoke("--yes")  # refreshes the reports linked by the lablog
+        subprocess.run(["bash", str(lablog)], cwd=results, check=True, capture_output=True)
+        delivery = next(results.glob("*_entrega01"))
+        linked = sorted(p.name for p in (delivery / "annotated_sites").iterdir())
+        self.assertEqual(len(linked), 2 * len(names))
+        self.assertTrue(all((delivery / "annotated_sites" / n).exists() for n in linked))
+        self.assertEqual(len(list((delivery / "pypgx").iterdir())), 6)
+        self.assertEqual(sorted(p.name for p in (delivery / "reports").iterdir()),
+                         ["pgx_metrics.json", "pgx_report.html", "timing_glnexus.tsv"])
+        self.assertEqual(
+            wgs.rsync_command(delivery, "user@ws:/data/beacon/"),
+            ["rsync", "-aL", "--partial", "--info=progress2", f"{delivery}/",
+             f"user@ws:/data/beacon/{delivery.name}/"],
+        )
 
 
 if __name__ == "__main__":

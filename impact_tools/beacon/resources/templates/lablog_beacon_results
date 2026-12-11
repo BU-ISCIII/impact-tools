@@ -1,0 +1,28 @@
+# lablog_beacon_results (impact-tools beacon wgs)
+# Run from the service RESULTS folder: links the Beacon WGS outputs into a delivery folder.
+# With several analyses of different dates, the wildcards link all of them.
+DELIVERY_FOLDER="$(date '+%Y%m%d')_entrega01"
+
+mkdir -p "${DELIVERY_FOLDER}"/{annotated_sites,pypgx,reports}
+
+# SnpEff-annotated PGx sites (chunks for the Beacon ingest; the concat only with --concat)
+cd "${DELIVERY_FOLDER}/annotated_sites"
+ln -s ../../../{{ANALYSIS_NAME}}/*_ANALYSIS03_ANNOTATION/chunks/*/*.annotated.vcf.gz* .
+ln -s ../../../{{ANALYSIS_NAME}}/*_ANALYSIS03_ANNOTATION/concat/*.annotated.vcf.gz* .
+cd -
+
+# PyPGx results
+cd "${DELIVERY_FOLDER}/pypgx"
+ln -s ../../../{{ANALYSIS_NAME}}/*_ANALYSIS02_PGX/pypgx/results/pgx/merged_*.csv .
+cd -
+
+# Reports (beacon wgs finish refreshes the PGx report and writes timing_glnexus.tsv)
+cd "${DELIVERY_FOLDER}/reports"
+ln -s ../../../{{ANALYSIS_NAME}}/*_ANALYSIS02_PGX/pgx_report.html .
+ln -s ../../../{{ANALYSIS_NAME}}/*_ANALYSIS02_PGX/pgx_metrics.json .
+ln -s ../../../{{ANALYSIS_NAME}}/*_ANALYSIS01_GLNEXUS/timing_glnexus.tsv .
+cd -
+
+# Remove broken links (outputs that were not produced, e.g. no concat or --no-pypgx)
+find "${DELIVERY_FOLDER}" -xtype l -delete
+find "${DELIVERY_FOLDER}" -type d -empty -delete
