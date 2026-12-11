@@ -96,20 +96,24 @@
       "gb_per_mb_per_sample": 0.003
     },
     "pgx": {
-      "executor": "local",
-      "output_dir": null,
+      "pgx_pilot_dir": null,
+      "pgx_env": null,
+      "pypgx_bundle": null,
       "ref_fasta": null,
-      "pgx_image": null,
-      "glnexus_image": null,
-      "glnexus_config": "gatk",
-      "snakemake_jobs": 8,
-      "pypgx_snakefile": null,
-      "slurm": {
-        "time_limit": "24:00:00",
-        "memory": "32G",
+      "af": {
+        "partition": "middle_idx",
+        "time": "2-00:00:00",
+        "cpus": 4,
+        "mem_gb": 16,
+        "max_parallel": 15,
+        "read_thread": 2,
+        "write_thread": 2
+      },
+      "pypgx": {
+        "partition": "middle_idx",
+        "time": "2-00:00:00",
         "cpus": 8,
-        "job_name": null,
-        "extra_args": []
+        "mem_gb": 32
       }
     }
   }

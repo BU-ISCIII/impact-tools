@@ -225,38 +225,28 @@ beacon:
     gb_per_mb_per_sample: 0.003
 
   pgx:
-    # Execution backend for `impact-tools beacon pgx`.
-    # Accepted values: local, hpc.
-    # local uses Docker; hpc generates an sbatch/Singularity launcher.
-    executor: local
-
-    # Root output directory. When null, PGx uses the current directory.
-    output_dir: null
-
-    # Required unless passed with --ref-fasta.
+    # `impact-tools beacon pgx`: pgx_pilot AF/QC (Snakefile) and PyPGx
+    # (Snakefile.pypgx) on Slurm, from the beacon glnexus chunks.
+    # Patched pgx_pilot v0.2.2 checkout (dtype=str in generate_groups.py,
+    # extract_pgx_samples.py and generate_sex_map.py).
+    pgx_pilot_dir: null
+    # micromamba environment of pgx_pilot (env.yml): name or path.
+    pgx_env: null
+    # Downloaded PyPGx bundle (version of PYPGX_VERSION in Snakefile.pypgx).
+    pypgx_bundle: null
+    # Reference the gVCFs were called against.
     ref_fasta: null
-
-    # Required unless passed with --pgx-image.
-    # Use a Docker image name for executor=local or a .sif path for executor=hpc.
-    pgx_image: null
-
-    # Optional GLnexus image. When null, the PGx code uses its built-in default.
-    glnexus_image: null
-
-    # GLnexus preset. "gatk" is the default used for DRAGEN gVCFs.
-    glnexus_config: gatk
-
-    # Number of Snakemake jobs used inside the generated PGx launcher.
-    snakemake_jobs: 8
-
-    # Optional PyPGx Snakefile path. Leave null unless the offline PyPGx resources
-    # are configured and --pypgx is used.
-    pypgx_snakefile: null
-
-    slurm:
-      # Used only when executor=hpc.
-      time_limit: "24:00:00"
-      memory: 32G
+    # Slurm resources, measured with 833 samples and 10 Mb chunks.
+    af:
+      partition: middle_idx
+      time: "2-00:00:00"
+      cpus: 4
+      mem_gb: 16
+      max_parallel: 15
+      read_thread: 2
+      write_thread: 2
+    pypgx:
+      partition: middle_idx
+      time: "2-00:00:00"
       cpus: 8
-      job_name: null
-      extra_args: []
+      mem_gb: 32

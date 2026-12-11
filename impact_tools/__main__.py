@@ -1609,365 +1609,97 @@ def beacon_glnexus_cmd(
 
 @beacon.command("pgx")
 @click.option(
-    "--release-id", "release_id",
-    default=None,
-    help=(
-        "Release identifier (alphanumeric, _ and -, max 63 chars). "
-        "Auto-derived from --samples-tsv filename if omitted."
-    ),
+    "-i", "--input", "input_path",
+    type=click.Path(path_type=Path, exists=True),
+    required=True,
+    help="beacon glnexus analysis folder (chunks.bed + chunks/), a folder with "
+         "*.vcf.gz (+ index), or a single joint VCF.",
 )
 @click.option(
     "--samples-tsv",
     type=click.Path(path_type=Path, exists=True, dir_okay=False),
     required=True,
-    help="Tab-separated sample metadata: sample_id, sex, country_code[, batch_id[, ancestry_group]].",
+    help="sample_id <TAB> sex (M/F) <TAB> country_code, header optional. May list "
+         "fewer samples than the VCF: the rest are removed.",
 )
 @click.option(
-    "--gvcf-dir",
-    type=click.Path(path_type=Path, file_okay=False),
-    default=None,
-    help="Directory to search recursively for *.hard-filtered.gvcf.gz files (DRAGEN output).",
-)
-@click.option(
-    "--gvcf-list",
-    type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    default=None,
-    help="File listing sample_id<TAB>gvcf_path entries (one per line).",
-)
-@click.option(
-    "--executor",
-    type=click.Choice(["local", "hpc"]),
-    default=None,
-    help=(
-        "Execution backend. 'local' runs with Docker; "
-        "'hpc' generates an sbatch script for SLURM using Singularity. "
-        "Defaults to beacon.pgx.executor in config, or 'local'."
-    ),
-)
-@click.option(
-    "--dry-run",
-    is_flag=True,
-    help=(
-        "Prepare the workspace and generate the launcher script, then stop: "
-        "do not execute (local) or submit (hpc)."
-    ),
-)
-@click.option(
-    "--force",
-    is_flag=True,
-    help="Remove an existing workspace and start fresh (needed to reuse a --release-id).",
-)
-@click.option(
-    "--pypgx",
-    is_flag=True,
-    help=(
-        "Enable the optional PyPGx sub-workflow. "
-        "Disabled by default until its offline resources are configured."
-    ),
-)
-@click.option(
-    "--output-dir", "-o",
-    type=click.Path(path_type=Path, file_okay=False),
-    default=None,
-    help="Root output directory. Defaults to current dir."
-         "(pgx_runs/ is created inside). Overrides beacon.pgx.output_dir in config.",
-)
-@click.option(
-    "--ref-fasta", "ref_fasta",
+    "--ref-fasta",
     type=click.Path(path_type=Path, dir_okay=False),
     default=None,
-    help=(
-        "Reference genome FASTA. Required, but may instead be set via "
-        "beacon.pgx.ref_fasta in config."
-    ),
+    help="Reference the gVCFs were called against (bcftools norm --check-ref).",
 )
+@click.option("--prefix", default="pgx", show_default=True,
+              help="Prefix of the AF/QC outputs: <prefix>_<chunk>.sites.pass.vcf.gz.")
+@click.option("--no-af", is_flag=True, help="Do not run the AF/QC workflow (Snakefile).")
+@click.option("--no-pypgx", is_flag=True, help="Do not run the PyPGx workflow (Snakefile.pypgx).")
 @click.option(
-    "--pgx-image", "pgx_image",
+    "-o", "--output-dir",
+    type=click.Path(path_type=Path, file_okay=False),
     default=None,
-    help=(
-        "pgx_pilot container image: a .sif path for --executor hpc, or a Docker "
-        "image reference for --executor local. Required, but may instead be set "
-        "via beacon.pgx.pgx_image in config."
-    ),
+    help="ANALYSIS folder where <DATE>_ANALYSIS02_PGX is created. Default: current folder.",
 )
-@click.option(
-    "--no-report",
-    is_flag=True,
-    help="Skip HTML report generation. Metrics JSON is always written.",
-)
-@click.option(
-    "--cleanup",
-    is_flag=True,
-    help=(
-        "Remove the results/temp scratch intermediates after a successful run. "
-        "Prompts for confirmation unless --force is given."
-    ),
-)
+@click.option("--pgx-pilot-dir", type=click.Path(path_type=Path, file_okay=False), default=None,
+              help="Patched pgx_pilot v0.2.2 checkout.")
+@click.option("--pgx-env", default=None, help="micromamba environment of pgx_pilot (name or path).")
+@click.option("--pypgx-bundle", type=click.Path(path_type=Path, file_okay=False), default=None,
+              help="Downloaded PyPGx bundle folder.")
 @click.pass_context
 def pgx_cmd(
     ctx: click.Context,
-    release_id: str | None,
+    input_path: Path,
     samples_tsv: Path,
-    gvcf_dir: Path | None,
-    gvcf_list: Path | None,
-    executor: str | None,
-    output_dir: Path | None,
     ref_fasta: Path | None,
-    pgx_image: str | None,
-    dry_run: bool,
-    force: bool,
-    pypgx: bool,
-    no_report: bool,
-    cleanup: bool,
+    prefix: str,
+    no_af: bool,
+    no_pypgx: bool,
+    output_dir: Path | None,
+    pgx_pilot_dir: Path | None,
+    pgx_env: str | None,
+    pypgx_bundle: Path | None,
 ) -> None:
-    """Run the pgx_pilot AF/QC pipeline for a DRAGEN gVCF batch.
-
-    Only --ref-fasta is required (pass it, or set beacon.pgx.ref_fasta in
-    ~/.impact_tools/extra_config.json). For --executor local the pgx_pilot image
-    defaults to the public ghcr.io/genome-of-europe/pgx_pilot:latest; for hpc a
-    local .sif must be given via --pgx-image / beacon.pgx.pgx_image. output_dir
-    defaults to the current directory. Remaining infrastructure (glnexus_image,
-    slurm settings, ...) is read from config. The optional PyPGx sub-workflow is
-    enabled with --pypgx. See the README for the full config schema.
-    """
+    """Prepare the pgx_pilot AF/QC and PyPGx workflows on Slurm (writes the analysis folder, submits nothing)."""
     configure_module_logging(ctx, "beacon_pgx")
+    conf = get_config_value(ctx.obj["configuration"], "beacon.pgx", {}) or {}
 
-    # Exactly one gVCF input source is required (Click cannot express XOR).
-    if gvcf_dir is None and gvcf_list is None:
-        raise click.UsageError("One of --gvcf-dir or --gvcf-list is required.")
-    if gvcf_dir is not None and gvcf_list is not None:
-        raise click.UsageError("--gvcf-dir and --gvcf-list are mutually exclusive.")
+    def pick(cli_value, key):
+        return cli_value if cli_value is not None else conf.get(key)
 
-    # --cleanup bakes a `rm -rf results/temp` into the generated script. Confirm
-    # interactively (default No) unless --force is given. Skip in dry-run, which
-    # writes no script.
-    cleanup_temp = False
-    if cleanup and not dry_run:
-        cleanup_temp = force or click.confirm(
-            "Remove intermediate files (results/temp) after a successful run?",
-            default=False,
-        )
-
-    resolved_samples_tsv = samples_tsv.resolve()
-
-    configuration = ctx.obj["configuration"]
-
-    # ── Read infrastructure from persistent config ────────────────────────────
-    pgx_conf = get_config_value(configuration, "beacon.pgx", {}) or {}
-
-    def _pgx_path(key: str) -> Path | None:
-        v = pgx_conf.get(key) or get_config_value(configuration, f"beacon.pgx.{key}", None)
-        return Path(v).expanduser().resolve() if v else None
-
-    ref_fasta = (
-        ref_fasta.expanduser().resolve() if ref_fasta is not None else _pgx_path("ref_fasta")
-    )
-    output_dir = (
-        output_dir.expanduser().resolve()
-        if output_dir is not None
-        else _pgx_path("output_dir") or Path.cwd().resolve()
-    )
-    pgx_image_raw = (
-        pgx_image
-        or pgx_conf.get("pgx_image")
-        or get_config_value(configuration, "beacon.pgx.pgx_image", None)
-    )
-    glnexus_image_raw = pgx_conf.get("glnexus_image") or get_config_value(
-        configuration, "beacon.pgx.glnexus_image", None
-    )
-    resolved_executor: str = (
-        executor
-        or pgx_conf.get("executor")
-        or get_config_value(configuration, "beacon.pgx.executor", "local")
-    )
-    # For local (Docker), default to the public pgx_pilot image so --pgx-image is
-    # optional. For hpc a local .sif is required, so there is no default.
-    if pgx_image_raw is None and resolved_executor == "local":
-        pgx_image_raw = beacon_pgx.PGX_DEFAULT_DOCKER_IMAGE
-    pgx_image: Path | None = (
-        Path(pgx_image_raw).expanduser().resolve()
-        if pgx_image_raw is not None and resolved_executor == "hpc"
-        else Path(pgx_image_raw)
-        if pgx_image_raw is not None
-        else None
-    )
-    glnexus_image: Path | None = (
-        Path(glnexus_image_raw).expanduser().resolve()
-        if glnexus_image_raw is not None and resolved_executor == "hpc"
-        else Path(glnexus_image_raw)
-        if glnexus_image_raw is not None
-        else None
-    )
-    glnexus_config: str = (
-        pgx_conf.get("glnexus_config")
-        or get_config_value(configuration, "beacon.pgx.glnexus_config", "gatk")
-    )
-    snakemake_jobs: int = int(
-        pgx_conf.get("snakemake_jobs")
-        or get_config_value(configuration, "beacon.pgx.snakemake_jobs", 8)
-    )
-    pypgx_snakefile_raw = pgx_conf.get("pypgx_snakefile") or get_config_value(
-        configuration, "beacon.pgx.pypgx_snakefile", None
-    )
-    pypgx_snakefile: Path | None = (
-        Path(pypgx_snakefile_raw).expanduser().resolve() if pypgx_snakefile_raw else None
-    )
-
-    # Validate required values early with clear guidance. Each may be supplied
-    # either via its CLI flag or under the beacon.pgx config namespace.
-    missing: list[str] = []
-    if ref_fasta is None:
-        missing.append("--ref-fasta / beacon.pgx.ref_fasta")
-    if pgx_image is None:
-        # Only reachable for --executor hpc (local defaults to the public image).
-        missing.append("--pgx-image / beacon.pgx.pgx_image (.sif required for hpc)")
-    if missing:
-        raise click.UsageError(
-            "Required values are missing. Pass them on the command line, or add "
-            "them to your extra_config.json under the beacon.pgx namespace:\n"
-            + "\n".join(f"  {k}" for k in missing)
-        )
-    assert ref_fasta is not None and output_dir is not None and pgx_image is not None
-
-    # Resolve the final release_id: <base>_BATCHNNN, where NNN auto-increments
-    # against existing runs under <output_dir>/pgx_runs. The base is the given
-    # --release-id or, if omitted, one derived from --samples-tsv.
-    release_base = release_id or beacon_pgx._derive_batch_id(resolved_samples_tsv)
-    release_id = beacon_pgx.next_release_id(output_dir, release_base)
-    log.info("release_id resolved: %s", release_id)
-
-    slurm_conf = pgx_conf.get("slurm") or get_config_value(configuration, "beacon.pgx.slurm", {}) or {}
-    slurm = beacon_pgx.SlurmConfig(
-        time_limit=slurm_conf.get("time_limit", "24:00:00"),
-        memory=slurm_conf.get("memory", "32G"),
-        cpus=slurm_conf.get("cpus", 8),
-        job_name=slurm_conf.get("job_name", f"pgx_{release_id}"),
-        extra_args=tuple(slurm_conf.get("extra_args", [])),
-    )
-
-    config = beacon_pgx.PgxPipelineConfig(
-        release_id=release_id,
-        output_dir=output_dir,
-        ref_fasta=ref_fasta,
-        pgx_image=pgx_image,
-        gvcf_dir=gvcf_dir.resolve() if gvcf_dir else None,
-        gvcf_list=gvcf_list.resolve() if gvcf_list else None,
-        samples_tsv=resolved_samples_tsv,
-        executor=resolved_executor,  # type: ignore[arg-type]
-        slurm=slurm,
-        snakemake_jobs=snakemake_jobs,
-        no_pypgx=not pypgx,
-        no_report=no_report,
-        dry_run=dry_run,
-        force=force,
-        cleanup_temp=cleanup_temp,
-        pypgx_snakefile=pypgx_snakefile,
-        glnexus_image=glnexus_image,
-        glnexus_config=glnexus_config,
-    )
-
-    started_at = datetime.now().astimezone().isoformat()
-    started_perf = time.perf_counter()
-    status: beacon_pgx.BatchStatus = "planned"
-    error_message: str | None = None
-    batch: beacon_pgx.PgxBatch | None = None
-    execution_script_path: Path | None = None
-    plan_warnings: list[str] = []
-
-    log.info("=" * 46)
-    log.info("Beacon pgx — release: %s", release_id)
-    log.info("=" * 46)
-    log.info("  Input mode:  %s", config.input_mode)
-    log.info("  Executor:    %s", resolved_executor)
-    log.info("  Output dir:  %s", config.workspace)
-
+    values = {
+        "pgx_pilot_dir": pick(pgx_pilot_dir, "pgx_pilot_dir"),
+        "pgx_env": pick(pgx_env, "pgx_env"),
+        "pypgx_bundle": pick(pypgx_bundle, "pypgx_bundle"),
+        "af": conf.get("af"),
+        "pypgx": conf.get("pypgx"),
+    }
+    ref = pick(ref_fasta, "ref_fasta")
     try:
-        batch, execution_script_path = beacon_pgx.plan_batch(config)
-        status = "planned"
-
-        log.info("Workspace:        %s", batch.workspace)
-        log.info("Execution script: %s", execution_script_path)
-        log.info("Batch plan for %r: %d sample(s)", release_id, len(batch.samples))
-        for s in batch.samples:
-            log.info("  %s  sex=%s  country=%s", s.sample_id, s.sex, s.country_code)
-
-        if dry_run:
-            verb = "Submit with: sbatch" if resolved_executor == "hpc" else "Run with: bash"
-            log.info("--dry-run: workspace ready, not executed. %s %s",
-                     verb, execution_script_path)
-            return
-
-        if resolved_executor == "hpc":
-            log.info(
-                "HPC execution script generated. Submit with: sbatch %s",
-                execution_script_path,
+        if ref is None and not no_af:
+            raise beacon_pgx.PgxError(
+                "Missing --ref-fasta (or beacon.pgx.ref_fasta in the configuration)"
             )
-            return
-
-        log.info("Running PGx pipeline locally...")
-        log.info("Command: bash %s", execution_script_path)
-
-        status = "running"
-        completed = subprocess.run(
-            ["bash", str(execution_script_path)],
-            cwd=str(batch.workspace),
-            check=False,
+        beacon_pgx.prepare_analysis(
+            input_path=input_path.expanduser().resolve(),
+            samples_tsv=samples_tsv.expanduser().resolve(),
+            ref_fasta=Path(ref or "").expanduser(),
+            prefix=prefix,
+            run_af=not no_af,
+            run_pypgx=not no_pypgx,
+            output_dir=(output_dir or Path.cwd()).expanduser().resolve(),
+            settings=beacon_pgx.settings_from_values(values),
         )
-
-        if completed.returncode != 0:
-            status = "af_failed"
-            raise click.ClickException(
-                "Local PGx pipeline failed with exit code "
-                f"{completed.returncode}. Check logs in: {batch.workspace / 'logs'}"
-            )
-
-        status = "completed"
-        log.info("Local PGx pipeline completed successfully.")
-
-
-    except beacon_pgx.ValidationError as exc:
-        status = "planned"
-        error_message = str(exc)
-        raise click.UsageError(str(exc)) from exc
-
-    except Exception as exc:
-        status = "planned"
-        error_message = f"{type(exc).__name__}: {exc}"
-        if isinstance(exc, (click.ClickException, click.UsageError)):
-            raise
+    except (beacon_pgx.PgxError, OSError, subprocess.CalledProcessError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    finally:
-        ended_at = datetime.now().astimezone().isoformat()
-        duration_seconds = time.perf_counter() - started_perf
 
-        if not dry_run and batch is not None:
-            try:
-                metrics_file = beacon_pgx.write_pgx_metrics(
-                    config=config,
-                    batch=batch,
-                    execution_script_path=execution_script_path,
-                    job_id=None,
-                    status=status,
-                    started_at=started_at,
-                    ended_at=ended_at,
-                    duration_seconds=duration_seconds,
-                    warnings=plan_warnings,
-                    error=error_message,
-                )
-                log.info("Metrics written: %s", metrics_file)
-
-                if not no_report:
-                    try:
-                        report_file = beacon_pgx.write_pgx_html_report(
-                            metrics_file=metrics_file
-                        )
-                        log.info("HTML report: %s", report_file)
-                    except Exception as report_exc:  # noqa: BLE001
-                        log.warning("Could not write HTML report: %s", report_exc)
-
-            except Exception as metrics_exc:  # noqa: BLE001
-                log.warning("Could not write metrics: %s", metrics_exc)
+@beacon.command("pgx-report")
+@click.argument("analysis_dir", type=click.Path(path_type=Path, exists=True, file_okay=False))
+def pgx_report_cmd(analysis_dir: Path) -> None:
+    """Refresh pgx_metrics.json and pgx_report.html of a beacon pgx analysis folder."""
+    try:
+        report = beacon_pgx.write_report(analysis_dir.expanduser().resolve())
+    except (beacon_pgx.PgxError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    log.info("HTML report: %s", report)
 
 
 @beacon.command("prepare-metadata")

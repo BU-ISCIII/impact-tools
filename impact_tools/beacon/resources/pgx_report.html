@@ -6,13 +6,17 @@
 
 {{ cards(summary_cards) }}
 
-{{ charts("Beacon PGx performance", performance_charts) }}
+{% if performance_charts %}
+{{ charts("AF/QC results", performance_charts) }}
+{% endif %}
 
 {{ details("Run details", run_details) }}
 
+{% if environment %}
 {{ details("Execution environment", environment) }}
+{% endif %}
 
-{{ table("Batch samples", sample_headers, sample_rows) }}
+{{ table("Samples", sample_headers, sample_rows) }}
 
 {% if output_rows %}
 {{ table("Generated outputs", output_headers, output_rows) }}

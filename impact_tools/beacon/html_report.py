@@ -480,158 +480,115 @@ def write_pgx_report(
     payload: dict,
     include_charts: bool = True,
 ) -> None:
-    """Write one visual report for a Beacon PGx batch run."""
+    """Write the report of a `beacon pgx` analysis folder (pgx_metrics.json)."""
     config = payload.get("config") or {}
-    environment = payload.get("environment") or {}
-    summary = payload.get("summary") or {}
-    outputs = payload.get("outputs") or {}
-    warnings = payload.get("warnings") or []
+    af = payload.get("af") or {}
+    pypgx = payload.get("pypgx") or {}
+    samples = payload.get("samples") or []
+    warnings = list(payload.get("warnings") or [])
+    run_af = config.get("run_af")
+    run_pypgx = config.get("run_pypgx")
 
-    pypgx_enabled = not config.get("no_pypgx", True)
-
-    output_rows = [
-        ("Sites PASS VCF", outputs.get("sites_pass")),
-        ("Sites all VCF", outputs.get("sites_all")),
-        ("Intermediate full sample VCF", outputs.get("intermediate")),
-    ]
-
-    if pypgx_enabled:
-        output_rows.extend(
-            [
-                ("PyPGx alleles", outputs.get("pgx_alleles")),
-                ("PyPGx genotypes", outputs.get("pgx_genotypes")),
-                ("PyPGx phenotypes", outputs.get("pgx_phenotypes")),
-            ]
+    sites_all = af.get("sites_all") or 0
+    sites_pass = af.get("sites_pass") or 0
+    if af.get("missing"):
+        warnings.append(
+            f"{len(af['missing'])} AF/QC chunk(s) not finished: "
+            + ", ".join(af["missing"][:20])
         )
+
+    per_chrom: dict[str, list[int]] = {}
+    for row in af.get("chunks") or []:
+        if row.get("done"):
+            chrom = row["chunk"].rsplit("_", 1)[0]
+            totals = per_chrom.setdefault(chrom, [0, 0])
+            totals[0] += row["sites_all"]
+            totals[1] += row["sites_pass"]
 
     performance_charts = []
-
-    if include_charts:
+    if include_charts and per_chrom:
         performance_charts.append(
-            _chart(
-                "PGx batch summary",
-                "count",
-                ["Samples", "Warnings"],
-                [
-                    summary.get("sample_count") or 0,
-                    len(warnings),
-                ],
-            )
+            _chart("Sites PASS per chromosome", "sites", list(per_chrom),
+                   [values[1] for values in per_chrom.values()])
         )
+        performance_charts.append(
+            _chart("PASS fraction per chromosome", "%", list(per_chrom),
+                   [100 * p / a if a else 0 for a, p in per_chrom.values()])
+        )
+
+    sexes = [sample.get("sex") for sample in samples]
+    summary_cards = [
+        _card("Status", payload.get("status"), "planned, partial or completed"),
+        _card("Samples", len(samples),
+              f"{sexes.count('M')} M / {sexes.count('F')} F of {payload.get('vcf_samples')} in the VCF"),
+    ]
+    if run_af:
+        summary_cards += [
+            _card("AF/QC chunks", f"{af.get('chunks_done', 0)} / {af.get('chunks_total', 0)}", "finished"),
+            _card("Sites all", sites_all, "finished chunks"),
+            _card("Sites PASS", sites_pass,
+                  f"{100 * sites_pass / sites_all:.1f}% of all" if sites_all else "finished chunks"),
+            _card("AF/QC task time", _duration(af.get("task_seconds")),
+                  f"longest chunk {_duration(af.get('longest_seconds'))}"),
+        ]
+    summary_cards.append(
+        _card("PyPGx",
+              ("done" if pypgx.get("done") else "not finished") if run_pypgx else "disabled",
+              f"{pypgx.get('genes_with_results', 0)} / {pypgx.get('genes_total') or 0} genes"
+              if run_pypgx else "--no-pypgx"),
+    )
+
+    output_rows = []
+    if run_af:
+        output_rows.append(("AF/QC chunk results", af.get("results_root")))
+        output_rows.append(("AF/QC file pattern", af.get("file_pattern")))
+    for name, target in (pypgx.get("outputs") or {}).items():
+        output_rows.append((f"PyPGx {name}", target))
 
     context = _base_context(
         page_title="Beacon PGx report",
-        report_title="Beacon PGx batch workflow",
+        report_title="Beacon PGx (pgx_pilot AF/QC + PyPGx)",
         badge=payload.get("status", "unknown"),
-        summary_cards=[
-            _card(
-                "Status",
-                payload.get("status"),
-                "workflow result",
-            ),
-            _card(
-                "Executor",
-                config.get("executor"),
-                "execution backend",
-            ),
-            _card(
-                "Runtime",
-                config.get("container_runtime"),
-                "container runtime",
-            ),
-            _card(
-                "Input mode",
-                config.get("input_mode"),
-                "gVCF source",
-            ),
-            _card(
-                "Samples",
-                summary.get("sample_count"),
-                "batch samples",
-            ),
-            _card(
-                "AF/QC",
-                "enabled",
-                "sites-only VCF workflow",
-            ),
-            _card(
-                "PyPGx",
-                "enabled" if pypgx_enabled else "disabled",
-                "optional pharmacogenomics workflow",
-            ),
-            _card(
-                "Warnings",
-                len(warnings),
-                "pre-run warnings",
-            ),
-            _card(
-                "Runtime",
-                _duration(payload.get("duration_seconds")),
-                "total wall time",
-            ),
-        ],
+        summary_cards=summary_cards,
         performance_charts=performance_charts,
     )
-
     context.update(
         run_details=_items(
             [
-                ("Release ID", payload.get("release_id")),
+                ("Analysis folder", payload.get("analysis_dir")),
                 ("Status", payload.get("status")),
-                ("Executor", config.get("executor")),
-                ("Container runtime", config.get("container_runtime")),
-                ("Input mode", config.get("input_mode")),
-                ("Output directory", config.get("output_dir")),
+                ("Input", config.get("input")),
+                ("Input chunk BED", config.get("input_bed")),
+                ("Sample sheet", config.get("samples_tsv")),
+                ("Output prefix", config.get("prefix")),
                 ("Reference FASTA", config.get("ref_fasta")),
-                ("PGx image", config.get("pgx_image")),
-                ("GLnexus image", config.get("glnexus_image")),
-                ("GLnexus config", config.get("glnexus_config")),
-                ("PyPGx enabled", pypgx_enabled),
-                ("PGx pilot commit", config.get("pgx_pilot_commit")),
-                ("Execution script", payload.get("execution_script")),
-                ("SLURM job ID", payload.get("job_id")),
-                ("Started at", payload.get("started_at")),
-                ("Ended at", payload.get("ended_at")),
-                ("Command", payload.get("command")),
-                ("Workflow error", payload.get("error")),
+                ("AF/QC workflow", "enabled" if run_af else "disabled (--no-af)"),
+                ("PyPGx workflow", "enabled" if run_pypgx else "disabled (--no-pypgx)"),
+                ("pgx_pilot checkout", config.get("pgx_pilot_dir")),
+                ("pgx_pilot version", config.get("pgx_pilot_version")),
+                ("micromamba environment", config.get("pgx_env")),
+                ("PyPGx bundle", config.get("pypgx_bundle")),
+                ("AF/QC resources", _slurm_resources(config.get("af_resources"), True)),
+                ("PyPGx resources", _slurm_resources(config.get("pypgx_resources"), False)),
+                ("Prepared at", payload.get("generated_at")),
+                ("Report updated at", payload.get("updated_at")),
+                ("impact-tools version", payload.get("impact_tools_version")),
             ]
         ),
-        environment=_items(
-            [
-                ("Host", environment.get("hostname")),
-                ("Platform", environment.get("platform")),
-                ("Python", environment.get("python")),
-            ]
-        ),
-        sample_headers=[
-            "Sample ID",
-        ],
+        environment=[],
+        sample_headers=["Sample ID", "Sex", "Country"],
         sample_rows=[
-            _table_row([sample_id])
-            for sample_id in summary.get("sample_ids") or []
+            _table_row([s.get("sample_id"), s.get("sex"), s.get("country_code")])
+            for s in samples
         ],
-        output_headers=[
-            "Output",
-            "Path",
-        ],
+        output_headers=["Output", "Path"],
         output_rows=[
-            _table_row(
-                [
-                    label,
-                    path_value,
-                ],
-                path_columns={1},
-            )
-            for label, path_value in output_rows
-            if path_value
+            _table_row([label, target], path_columns={1})
+            for label, target in output_rows
+            if target
         ],
-        warning_headers=[
-            "Warning",
-        ],
-        warning_rows=[
-            _table_row([warning])
-            for warning in warnings
-        ],
+        warning_headers=["Warning"],
+        warning_rows=[_table_row([warning]) for warning in warnings],
         artifacts=[
             {"label": label, "path": target}
             for label, target in [
@@ -647,6 +604,17 @@ def write_pgx_report(
         template_name="pgx_report.html",
         context=context,
     )
+
+
+def _slurm_resources(values: dict | None, array: bool) -> str | None:
+    if not values:
+        return None
+    text = (
+        f"{values.get('partition')}, {values.get('time')}, "
+        f"{values.get('cpus')} CPUs, {values.get('mem_gb')}G"
+    )
+    return f"{text}, {values.get('max_parallel')} at once" if array else text
+
 
 def write_variant_ingest_report(
     path: Path,
