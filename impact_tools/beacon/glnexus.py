@@ -428,6 +428,44 @@ def _glnexus_config(value: str | None, analysis_dir: Path) -> tuple[str, str, Pa
 
 
 ANALYSIS_TEMPLATE = "ANALYSIS01_GLNEXUS"
+SERVICE_FOLDERS = ("ANALYSIS", "DOC", "RAW", "REFERENCES", "RESULTS", "TMP")
+
+
+def link_into(folder: Path, source: Path) -> Path:
+    """Link source into a service folder (RAW, REFERENCES); keep a link already there."""
+    target = folder / source.name
+    real = source.resolve()
+    if not real.is_file():
+        raise GlnexusError(f"Not found: {source}")
+    if target.is_symlink() or target.exists():
+        if target.resolve() != real:
+            raise GlnexusError(f"{target} already exists and is not {real}")
+        return target
+    target.symlink_to(real)
+    return target
+
+
+def link_reference(service_dir: Path, ref_fasta: Path) -> str:
+    """REFERENCES/<fasta> and its .fai; returns the path the lablogs use."""
+    refs = service_dir.resolve() / "REFERENCES"
+    link = link_into(refs, ref_fasta)
+    link_into(refs, Path(f"{ref_fasta}.fai"))
+    return f"../../REFERENCES/{link.name}"
+
+
+def link_gvcfs(service_dir: Path, input_path: Path, gvcf_dir: Path,
+               sample_ids: list[str]) -> str:
+    """RAW/<sample>.hard-filtered.gvcf.gz(.tbi); returns the --input the lablog uses."""
+    raw = service_dir.resolve() / "RAW"
+    if input_path.is_file():
+        link = link_into(raw, input_path)
+        link_into(raw, Path(f"{input_path}.tbi"))
+        return f"../../RAW/{link.name}"
+    if gvcf_dir.resolve() != raw:
+        for sample in sample_ids:
+            for suffix in ("", ".tbi"):
+                link_into(raw, gvcf_dir / f"{sample}{DIR_SUFFIX}{suffix}")
+    return "../../RAW"
 RESULTS_LABLOG = "lablog_glnexus_results"
 
 
@@ -470,8 +508,9 @@ def setup_service(
 ) -> Path:
     """`beacon glnexus prepare`: BU-ISCIII service layout with the GLnexus lablogs.
 
-    Writes ANALYSIS/samples_id.txt (and ANALYSIS/samples.tsv with chrX/chrY),
-    ANALYSIS/lablog_glnexus (mv ANALYSIS01_GLNEXUS to its dated name) and
+    Links the gVCFs into RAW and the reference into REFERENCES (the lablogs read
+    them from there), and writes ANALYSIS/samples_id.txt (and ANALYSIS/samples.tsv
+    with chrX/chrY), ANALYSIS/lablog_glnexus (mv ANALYSIS01_GLNEXUS to its dated name) and
     ANALYSIS/ANALYSIS01_GLNEXUS/lablog, which writes the Slurm scripts when it is run
     inside the dated folder. Returns the template folder.
     """
@@ -490,8 +529,10 @@ def setup_service(
         raise GlnexusError(
             f"{analysis} already has the GLnexus lablogs: run bash lablog_glnexus there"
         )
-    for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
+    for folder in SERVICE_FOLDERS:
         (service_dir / folder).mkdir(parents=True, exist_ok=True)
+    raw_input = link_gvcfs(service_dir, input_path, gvcf_dir, sample_ids)
+    ref_link = link_reference(service_dir, ref_fasta)
     _write_once(analysis / "samples_id.txt", "".join(f"{s}\n" for s in sample_ids))
     if sheet is not None:
         # The service sample sheet; the lablog links it into the dated folder
@@ -504,8 +545,8 @@ def setup_service(
     values = {
         "VERSION": __version__,
         "ENV": sys.prefix,
-        "INPUT": shlex.quote(str(gvcf_dir if input_path.is_dir() else input_path.resolve())),
-        "REF_FASTA": shlex.quote(str(ref_fasta.resolve())),
+        "INPUT": shlex.quote(raw_input),
+        "REF_FASTA": shlex.quote(ref_link),
         "CHROMOSOMES": shlex.quote(chromosomes),
         "CHUNK_MB": str(chunk_mb),
         "PADDING": str(padding),

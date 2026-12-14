@@ -29,15 +29,17 @@ class WgsFixture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = self.root = Path(tmp.name)
         self.service = root / "SERVICE"
-        for folder in ("RAW", "ANALYSIS", "TMP", "REFERENCES"):
-            (self.service / folder).mkdir(parents=True)
+        # gVCFs and reference outside the service: prepare links them into RAW and REFERENCES
+        self.gvcfs = root / "gvcfs"
+        for folder in (self.gvcfs, root / "refs"):
+            folder.mkdir()
         for sample in ("001", "002", "003"):
-            gvcf = self.service / "RAW" / f"{sample}.hard-filtered.gvcf.gz"
+            gvcf = self.gvcfs / f"{sample}.hard-filtered.gvcf.gz"
             gvcf.write_text("x")
             Path(f"{gvcf}.tbi").write_text("x")
         self.samples = root / "samples.tsv"
         self.samples.write_text("sample_id\tsex\tcountry_code\n001\tM\tES\n002\tF\tES\n")
-        self.ref = self.service / "REFERENCES" / "hg38.fa"
+        self.ref = root / "refs" / "hg38.fa"
         self.ref.write_text(">chr21\nN\n")
         Path(f"{self.ref}.fai").write_text("chr21\t46709983\t7\t60\t61\nchrX\t15000000\t1\t60\t61\n")
         for image in ("glnexus.sif", "bcftools.img"):
@@ -74,7 +76,7 @@ class WgsFixture(unittest.TestCase):
         """beacon wgs prepare: service layout + lablogs (+ the DOC settings the CLI writes)."""
         arguments = dict(
             service_dir=self.service,
-            gvcf_dir=self.service / "RAW",
+            gvcf_dir=self.gvcfs,
             samples_tsv=self.samples,
             ref_fasta=self.ref,
             chromosomes="chr21,chrX",
@@ -146,6 +148,16 @@ class PrepareTests(WgsFixture):
         # DOC only holds the configuration; nothing of the samples in the service root
         self.assertEqual([p.name for p in (self.service / "DOC").iterdir()], ["impact_tools_beacon.json"])
         self.assertFalse((self.service / "samples_id.txt").exists())
+        # RAW: links to the gVCFs of the sample sheet only; REFERENCES: the reference
+        self.assertEqual(sorted(p.name for p in (self.service / "RAW").iterdir()), [
+            "001.hard-filtered.gvcf.gz", "001.hard-filtered.gvcf.gz.tbi",
+            "002.hard-filtered.gvcf.gz", "002.hard-filtered.gvcf.gz.tbi",
+        ])
+        self.assertEqual((self.service / "REFERENCES" / "hg38.fa").resolve(), self.ref.resolve())
+        self.assertTrue((self.service / "REFERENCES" / "hg38.fa.fai").is_symlink())
+        lablog = (analysis / "ANALYSIS01_GLNEXUS" / "lablog").read_text()
+        self.assertIn("--input ../../RAW", lablog)
+        self.assertIn("--ref-fasta ../../REFERENCES/hg38.fa", lablog)
         for name in ("ANALYSIS01_GLNEXUS", "ANALYSIS02_PGX", "ANALYSIS03_ANNOTATION"):
             self.assertEqual([p.name for p in (analysis / name).iterdir()], ["lablog"])
         self.assertEqual((analysis / "samples_id.txt").read_text(), "001\n002\n")

@@ -19,7 +19,11 @@ impact-tools/
 │   ├── beacon/
 │   │   ├── ingest.py            # Dataset and variant ingestion workflows
 │   │   ├── liftover.py          # VCF liftover workflow (GRCh37 → GRCh38)
-│   │   └── pgx.py               # pgx_pilot workspace preparation and execution
+│   │   ├── glnexus.py           # GLnexus joint genotyping in chunks on Slurm
+│   │   ├── pgx.py               # pgx_pilot AF/QC and PyPGx on Slurm
+│   │   ├── annotate_sites.py    # SnpEff annotation of sites-only VCFs on Slurm
+│   │   ├── wgs.py               # glnexus -> pgx -> annotate-sites chain, delivery and finish
+│   │   └── resources/           # GLnexus config, lablog and Slurm templates, reports
 │   └── ega/
 │       ├── encrypt.py           # Crypt4GH encryption workflow
 │       ├── slurm.py             # HPC/SLURM encryption planning
@@ -52,6 +56,8 @@ impact-tools ega --help
 
 ### User Configuration
 
+Defaults ship in
+[`impact_tools/conf/configuration.json`](impact_tools/conf/configuration.json).
 Persistent machine- or user-specific paths can be stored in
 `~/.impact_tools/extra_config.json`. This keeps values such as log locations,
 Crypt4GH keys and Inbox connection settings out of repeated command lines.
@@ -126,15 +132,16 @@ for ingestion into the Go-IMPaCT Beacon v2 deployment.
 Current focus:
 
 1. Detect the genome build of input VCFs.
-2. Lift over variants from GRCh37 to GRCh38 using CrossMap via Docker.
-3. Fix contig headers, sort, compress and index the output.
-4. Clean obsolete INFO annotations incompatible with downstream ingestion.
-5. Infer sample sex from non-ref chrY variant counts.
-6. Prepare per-sample pgx_pilot workspaces (symlinks, config, samples.tsv).
-7. Run the pgx_pilot Snakemake pipeline via Docker to produce sites-only VCFs.
-8. Build the RI-tools metadata CSVs (individuals, biosamples, runs, analyses,
+2. **(OPTIONAL)** Lift over variants from GRCh37 to GRCh38 using CrossMap via Docker.
+3. Preprocess a cohort of DRAGEN gVCFs on Slurm: 
+  A) GLnexus joint genotyping,
+  B) pgx_pilot allele frequencies and QC, PyPGx, and 
+  C) SnpEff annotation of the
+   sites that pass QC (`beacon wgs`, or each step alone).
+4. Deliver the annotated sites-only VCFs and clean the temporary work files.
+5. Build the RI-tools metadata CSVs (individuals, biosamples, runs, analyses,
    cohorts, datasets) from DRAGEN output, for dataset ingestion.
-9. Register Beacon datasets end-to-end: generate dataset artifacts locally,
+6. Register Beacon datasets end-to-end: generate dataset artifacts locally,
    import dataset metadata into MongoDB, store dataset flags and permissions in
    MongoDB, register dataset-scoped DUO filtering terms, and verify dataset
    visibility via `/api/datasets`.
@@ -151,12 +158,18 @@ impact-tools beacon liftover
         |  <sample>.GRCh38.clean.vcf.gz.tbi
         v
 Lifted VCFs (GRCh38, liftover/)
+
+
+DRAGEN gVCFs (GRCh38, one per sample)
         |
         v
-impact-tools beacon pgx
+impact-tools beacon wgs (HPC)
+        |  1. beacon glnexus         joint genotyping in 10 Mb chunks
+        |  2. beacon pgx             pgx_pilot AF/QC per chunk + PyPGx
+        |  3. beacon annotate-sites  SnpEff INFO/ANN per chunk
         |
-        |  pgx_runs/<release_id>/      (shared workspace)
-        |  <release_id>.sites.pass.vcf.gz  (Beacon-ready, PASS QC, with AF)
+        |  <prefix>_<chunk>.sites.pass.vcf.gz -> <chunk>.annotated.vcf.gz
+        |  (Beacon-ready: PASS QC, with AF and ANN)
         v
 impact-tools beacon prepare-metadata   (reads the same DRAGEN output batch)
         |
@@ -259,118 +272,64 @@ Each liftover run writes per sample under `<base-dir>/liftover/`:
 | `<sample>.GRCh38.clean.vcf.gz.tbi` | Tabix index. |
 | `<sample>_liftover.log` | Full stdout/stderr log from bcftools and CrossMap. |
 
-### Prepare and Run the PGx Batch Pipeline
+### Preprocess DRAGEN gVCFs for Beacon
 
-`beacon pgx` runs the pgx_pilot AF/QC pipeline over a cohort of DRAGEN gVCF
-files. It performs joint genotyping with GLnexus, validates the resulting
-multi-sample VCF, and executes the Snakemake AF/QC and optional PyPGx workflows
-inside a container.
+Four commands take a cohort from one DRAGEN gVCF per sample to annotated
+sites-only VCFs, on Slurm, with the BU-ISCIII service layout: `prepare` lays out
+`ANALYSIS`, `DOC`, `RAW`, `REFERENCES`, `RESULTS` and `TMP`, each analysis folder has a `lablog` that
+writes its Slurm scripts, and `_01_*.sh` submits them. Nothing is submitted by
+`prepare`.
 
-#### Configuration
+| Command | Analysis folder | Step |
+| --- | --- | --- |
+| `beacon glnexus` | `<DATE>_ANALYSIS01_GLNEXUS` | Joint genotyping with GLnexus 1.4.1, in 10 Mb chunks with 5 kb padding (309 chunks for hg38 chr1-chrY). |
+| `beacon pgx` | `<DATE>_ANALYSIS02_PGX` | pgx_pilot v0.2.2 AF/QC per chunk (`sites.pass`, `sites.all`, `full_sample_data`) and PyPGx on the pharmacogenes. |
+| `beacon annotate-sites` | `<DATE>_ANALYSIS03_ANNOTATION` | SnpEff 5.4 `INFO/ANN` per chunk, keeping every original field. |
+| `beacon wgs` | the three above | Prepares the three steps and submits them chained with `afterok`. |
 
-Infrastructure paths live in `~/.impact_tools/extra_config.json` under the
-`beacon.pgx` namespace. `ref_fasta`, `output_dir` and `pgx_image` are required;
-everything else has defaults.
+Inputs: a folder with `<sample>.hard-filtered.gvcf.gz` (+ `.tbi`) and a sample
+sheet `samples.tsv` (`sample_id`, `sex` M/F, `country_code`; header optional).
+The tool paths (reference, images, pgx_pilot, PyPGx bundle, SnpEff) default to
+those of the BU-ISCIII HPC; override them in `~/.impact_tools/extra_config.json`
+or with `--config-file`.
 
-```json
-{
-  "beacon": {
-    "pgx": {
-      "ref_fasta":       "/refs/GRCh38.fa",
-      "output_dir":      "/results/pgx",
-      "pgx_image":       "/images/pgx_pilot_v1.sif",
-      "glnexus_image":   "/images/glnexus_v1.4.1.sif",
-      "executor":        "hpc",
-      "glnexus_config":  "gatk",
-      "snakemake_jobs":  8,
-      "pypgx_snakefile": null,
-      "slurm": {
-        "time_limit": "48:00:00",
-        "memory":     "64G",
-        "cpus":       16,
-        "extra_args": []
-      }
-    }
-  }
-}
-```
-
-Use `--config-file` to override the persistent config for a single run.
-
-#### Usage
-
-Prepare the workspace and SLURM script, without submitting:
+Whole chain, from the service folder:
 
 ```bash
-impact-tools beacon pgx \
-  --samples-tsv /data/IMPACT_BATCH_001.samples.tsv \
-  --gvcf-dir /data/gvcfs/ \
-  --executor hpc \
-  --prepare
+impact-tools beacon wgs prepare -i /path/to/RAW --samples-tsv samples.tsv --prefix goe833
+cd ANALYSIS
+bash lablog_wgs          # dates the three analysis folders, writes _01_wgs.sh and _02_status_wgs.sh
+bash _01_wgs.sh          # GLnexus -> PGx -> annotation, each step after the previous one
+bash _02_status_wgs.sh   # progress of the three steps
 ```
 
-Pass gVCF paths explicitly instead of a directory scan:
+Run `_01_wgs.sh` again to resume after a failure: finished chunks are not
+repeated. To go step by step, run `bash lablog` and `bash _01_*.sh` inside each
+dated folder, in order.
+
+Each step alone (each `prepare` lays out its own service):
 
 ```bash
-impact-tools beacon pgx \
-  --samples-tsv /data/IMPACT_BATCH_001.samples.tsv \
-  --gvcf-list /data/batch001.list \
-  --prepare
+impact-tools beacon glnexus prepare -i /path/to/RAW --samples-tsv samples.tsv
+impact-tools beacon pgx prepare -i /path/to/<DATE>_ANALYSIS01_GLNEXUS --samples-tsv samples.tsv --prefix goe833
+impact-tools beacon annotate-sites prepare -i /path/to/<DATE>_ANALYSIS02_PGX
+# then: cd ANALYSIS; bash lablog_<step>; cd <DATE>_ANALYSIS0N_<STEP>; bash lablog; bash _01_<step>.sh
 ```
 
-Override the output directory for this run only:
+On chrX and chrY, DRAGEN calls males haploid. GLnexus uses there a configuration
+without the ploidy-dependent FORMAT fields (`GP`, `PL`, `PRI`, `SPL`), and the
+haploid calls of males, which GLnexus writes as `./N`, are rewritten as `N/N` so
+that pgx_pilot turns them back into haploid calls. That is why `beacon glnexus`
+needs `--samples-tsv` when chrX or chrY are genotyped.
 
-```bash
-impact-tools beacon pgx \
-  --samples-tsv /data/IMPACT_BATCH_001.samples.tsv \
-  --gvcf-dir /data/gvcfs/ \
-  --output-dir /scratch/pgx_runs \
-  --prepare
-```
+Delivery and closing: `bash lablog_beacon_results` in `RESULTS` creates
+`<DATE>_entrega01` with links to the annotated VCFs, the PyPGx results and the
+reports; `impact-tools beacon wgs finish <service>/ANALYSIS` deletes the
+temporary work files (asks first, never deletes results) and, with
+`--transfer user@host:/path`, copies the delivery with rsync.
 
-Validate inputs and print the plan without writing anything:
-
-```bash
-impact-tools beacon pgx \
-  --samples-tsv /data/IMPACT_BATCH_001.samples.tsv \
-  --gvcf-dir /data/gvcfs/ \
-  --dry-run
-```
-
-Exactly one gVCF source is required: `--gvcf-dir` (recursive scan) or
-`--gvcf-list` (explicit `sample_id<TAB>path` file).
-`--release-id` is auto-derived from the TSV filename when omitted
-(e.g. `IMPACT_BATCH_001.samples.tsv` → `IMPACT_BATCH_001`).
-`--ref-fasta`, `--output-dir` and `--pgx-image` override their config counterparts
-for a single run.
-Use `--force` to remove an existing workspace and start fresh.
-Use `--pypgx` to enable the optional PyPGx pharmacogenomics sub-workflow.
-Use `--no-report` to skip HTML report generation (metrics JSON is always written).
-Use `--cleanup` to remove the `results/temp` scratch intermediates after a
-successful run (prompts for confirmation unless `--force` is given).
-
-#### What the generated script does
-
-1. **GLnexus joint genotyping** — all gVCFs are merged into a single multi-sample VCF.
-2. **Sample validation** — the VCF sample list is diffed against `expected_samples.txt`; the script aborts on mismatch.
-3. **Snakemake AF/QC pipeline** — normalisation, masking, allele-frequency calculation and QC tagging, producing a sites-only PASS VCF ready for Beacon ingestion.
-4. **PyPGx** (optional, `--pypgx`) — per-sample pharmacogenomic allele, genotype and phenotype calls.
-5. **Cleanup** (optional, `--cleanup`) — removes the `results/temp` scratch intermediates. Runs only after the steps above succeed, so failures leave the temp files in place for debugging.
-
-#### pgx_pilot Outputs
-
-| File | Content |
-| --- | --- |
-| `pgx_runs/<release_id>/config.yaml` | Snakemake config for this release. |
-| `pgx_runs/<release_id>/manifests/` | `samples.tsv`, `gvcfs.list`, `expected_samples.txt`, `batch.json`. |
-| `pgx_runs/<release_id>/slurm/pgx_<release_id>.sbatch` | Generated SLURM launcher (`.sh` for `--executor local`). |
-| `pgx_runs/<release_id>/data/<release_id>.joint.vcf.gz` | GLnexus multi-sample VCF. |
-| `pgx_runs/<release_id>/results/<release_id>.sites.pass.vcf.gz` | Sites-only VCF, PASS QC, with population AF. Ready for Beacon ingestion. |
-| `pgx_runs/<release_id>/results/<release_id>.sites.all.vcf.gz` | Sites-only VCF, all variants. |
-| `pgx_runs/<release_id>/results/intermediate/<release_id>.full_sample_data.vcf.gz` | Per-sample genotypes with QC tags. |
-| `pgx_runs/<release_id>/results/pgx/` | PyPGx allele, genotype and phenotype CSVs (when `--pypgx` is used). |
-| `pgx_runs/<release_id>/logs/` | SLURM stdout/stderr, metrics JSON and HTML report. |
-
+Full guide, outputs and configuration: [docs/beacon/wgs.md](docs/beacon/wgs.md).
+Spanish summary: [docs/beacon/LEAME.md](docs/beacon/LEAME.md).
 
 ### Prepare Metadata from DRAGEN Output
 
@@ -1108,7 +1067,10 @@ Run syntax checks:
 python3 -m py_compile \
   impact_tools/__main__.py \
   impact_tools/beacon/liftover.py \
+  impact_tools/beacon/glnexus.py \
   impact_tools/beacon/pgx.py \
+  impact_tools/beacon/annotate_sites.py \
+  impact_tools/beacon/wgs.py \
   impact_tools/beacon/mongo.py \
   impact_tools/beacon/ingest.py \
   impact_tools/beacon/ritools.py \
@@ -1124,7 +1086,10 @@ Inspect CLI help:
 ```bash
 python3 -m impact_tools --help
 python3 -m impact_tools beacon liftover --help
+python3 -m impact_tools beacon wgs --help
+python3 -m impact_tools beacon glnexus --help
 python3 -m impact_tools beacon pgx --help
+python3 -m impact_tools beacon annotate-sites --help
 python3 -m impact_tools beacon ingest --help
 python3 -m impact_tools beacon ingest dataset --help
 python3 -m impact_tools beacon ingest variants --help

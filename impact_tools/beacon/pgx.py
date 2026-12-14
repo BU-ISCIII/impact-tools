@@ -35,6 +35,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from impact_tools import __version__
+from impact_tools.beacon.glnexus import SERVICE_FOLDERS, GlnexusError, link_reference
 
 log = logging.getLogger(__name__)
 
@@ -659,7 +660,7 @@ def setup_service(
     template = analysis / ANALYSIS_TEMPLATE
     if template.exists() or (analysis / "lablog_pgx").exists():
         raise PgxError(f"{analysis} already has the PGx lablogs: run bash lablog_pgx there")
-    for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
+    for folder in SERVICE_FOLDERS:
         (service_dir / folder).mkdir(parents=True, exist_ok=True)
     sheet = analysis / "samples.tsv"
     if sheet.exists() and parse_samples_tsv(sheet) != samples:
@@ -679,7 +680,10 @@ def setup_service(
         input_arg = shlex.quote(str(input_path.resolve()))
     options = []
     if ref_fasta is not None:
-        options.append(f"--ref-fasta {shlex.quote(str(ref_fasta.resolve()))}")
+        try:
+            options.append(f"--ref-fasta {shlex.quote(link_reference(service_dir, ref_fasta))}")
+        except GlnexusError as exc:
+            raise PgxError(str(exc)) from exc
     options.append(f"--prefix {prefix}")
     if not run_af:
         options.append("--no-af")

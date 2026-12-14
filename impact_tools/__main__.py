@@ -1535,7 +1535,8 @@ _SERVICE_OPTION = click.option(
     "-o", "--output-dir", "service_dir",
     type=click.Path(path_type=Path, file_okay=False),
     default=None,
-    help="Service folder where ANALYSIS, DOC, RESULTS and TMP are laid out. Default: current folder.",
+    help="Service folder where ANALYSIS, DOC, RAW, REFERENCES, RESULTS and TMP are laid out. "
+         "Default: current folder.",
 )
 
 

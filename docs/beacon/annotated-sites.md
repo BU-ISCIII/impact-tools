@@ -1,86 +1,61 @@
-# Annotate PGx PASS sites on Slurm
+# Annotate sites-only VCFs with SnpEff on Slurm
 
-Run this stage after PGx allele-frequency calculation and variant QC. It accepts
-indexed `sites.pass` VCFs and produces a single indexed sites-only VCF for Beacon.
-Each variant retains the PGx record fields, including `AC`, `AN`, `AF`, population
-statistics and `QC_STATUS`. SnpEff contributes `INFO/ANN`. PGx retains genotypes in
-`full_sample_data` and GLnexus retains its joint VCF for genotype analyses.
+`impact-tools beacon annotate-sites` adds SnpEff `INFO/ANN` to sites-only VCFs, one
+Slurm array task per VCF. It is step 3 of the [VCF preprocessing for Beacon](wgs.md),
+and `beacon wgs` runs it after PGx. This page covers running it on its own.
 
-## Inputs and requirements
+## Inputs
 
-- The BED used to distribute the cohort, in genomic order. Columns are
-  chromosome, zero-based start, end and chunk name. Extra columns, such as a
-  padded interval used during genotyping, are accepted.
-- The PGx **chunks** directory. With prefix `glnexus_833`, a chunk named
-  `chr1_001` must have `chr1_001/results/glnexus_833_chr1_001.sites.pass.vcf.gz`,
-  its TBI or CSI index, and a `chr1_001/done` marker. The marker contains
-  `chunk<TAB>seconds<TAB>sites.all count<TAB>sites.pass count`. A count of zero
-  is valid.
-- Python with `impact-tools` installed, `gzip`, SnpEff with a locally installed
-  genome database and bcftools 1.20 or another version supporting
-  `--write-index=csi` for `view` and `concat`. All binaries and reference files
-  must be accessible on the compute nodes. Absolute executable paths or
-  executable container wrappers can be passed explicitly.
-- A disk-backed scratch directory visible from the compute nodes. The worker
-  stages one compressed input chunk there and streams the annotation pipeline.
-  The output workspace and Slurm logs must be on shared storage. Allow space
-  for the indexed annotated chunks and a second copy in the combined VCF.
+| `-i` | What is annotated |
+| --- | --- |
+| A `beacon pgx` analysis folder | `af/chunks/<chunk>/results/<prefix>_<chunk>.<kind>.vcf.gz` of every chunk, in `chunks.bed` order. `--kind` chooses `sites.pass` (default) or `sites.all`. |
+| A folder with `*.vcf.gz` | Every sites-only VCF of the folder, each with its `.tbi` or `.csi`. |
+| One `*.vcf.gz` | That VCF. |
 
-## Prepare, submit and resume
+A PGx folder can be prepared while its chunks are still running: each annotation task
+checks that its PGx chunk has finished when it starts.
 
-Run in the environment you want the Slurm scripts to use. The generated
-scripts invoke the Python interpreter used at preparation time.
+## Prepare and run
 
 ```bash
-impact-tools beacon annotate-sites prepare \
-  --bed /project/glnexus/chunks_10Mb.bed \
-  --pgx-chunks /project/pgx/01-pgx-833-chunks/chunks \
-  --prefix glnexus_833 \
-  --genome GRCh38.p14 \
-  --snpeff-config /resources/snpeff/snpEff.config \
-  --snpeff-data /resources/snpeff/data \
-  --scratch-dir /scratch/project \
-  --output-dir /project/annotation/pass \
-  --concurrency 8
-
-impact-tools beacon annotate-sites submit /project/annotation/pass --partition short_idx
-impact-tools beacon annotate-sites status /project/annotation/pass
+cd /data/ucct/bi/research/<service>
+impact-tools beacon annotate-sites prepare -i /path/to/<DATE>_ANALYSIS02_PGX
+cd ANALYSIS
+bash lablog_annotation             # ANALYSIS03_ANNOTATION -> <DATE>_ANALYSIS03_ANNOTATION
+cd <DATE>_ANALYSIS03_ANNOTATION
+bash lablog                        # writes chunks.tsv and the Slurm scripts
+bash _01_annotation.sh             # submits the array (and the concat with --concat)
+bash _02_status_annotation.sh
 ```
 
-Preparation records the BED order, input paths and file metadata, expected
-counts, SnpEff database and job resources in `plan.json`. It also writes
-`annotate.sbatch` and `concat.sbatch`. To change a prepared configuration, use a
-new output directory.
+Add `--concat` to `prepare` to also join the annotated chunks, in order, into
+`concat/<prefix>.<kind>.annotated.vcf.gz`. It is a single job and slow on the whole
+genome; the Beacon can ingest the chunks instead.
 
-Submission runs missing chunk tasks and schedules concatenation with an
-`afterok` dependency. The job IDs go in `jobs.tsv`. After a failed run has left
-the queue, run `submit` again with the same workspace to recover missing chunks
-or retry concatenation. Use `status` for published chunks and the Slurm logs
-under `logs/` to diagnose failed tasks.
+## What each task does
 
-The worker checks every record's allele identity, `QC_STATUS=PASS` and `ANN`.
-An empty chunk is published with zero records. The gather step checks genomic
-order and duplicate alleles across chunk boundaries, skips empty chunks when
-building a nonempty combined VCF, verifies the CSI record count, and publishes:
+1. Decompresses its VCF into a temporary folder of the node (`$SLURM_TMPDIR`, or `/tmp`).
+2. Runs SnpEff 5.4 with the configured genome (`GRCh38.p14` by default).
+3. Merges `ANN` into the original records: every record and field is kept as it was
+   (`AC`, `AN`, `AF`, `QC_STATUS`...) and only `INFO/ANN` is added. The task fails if a
+   record is lost or its identity changes. Records left without `ANN` are reported as
+   a warning.
+4. Compresses, indexes and publishes `chunks/<chunk>/<chunk>.annotated.vcf.gz(.tbi)`,
+   `summary.tsv` (records, records with `ANN` and seconds per stage) and `COMPLETED`.
 
-- `combined/sites.pass.annotated.vcf.gz`
-- `combined/sites.pass.annotated.vcf.gz.csi`
-- `combined/summary.json` and `combined/COMPLETED`
+Resources and tool paths are in the `annotate` section of `DOC/impact_tools_beacon.json`
+(see the [configuration reference](wgs.md#configuration-reference)).
 
-PGx normalization can shift positions left of a BED boundary. The reports
-count sites outside their original BED core. The gather step accepts shifted
-sites that preserve global order and rejects out-of-order or duplicated
-boundary alleles. Review the affected source chunks if that check fails.
+## Delivery
+
+`prepare` writes `RESULTS/lablog_annotation_results`. Run it inside `RESULTS` to create
+`<DATE>_entrega01/annotated_sites/` with links to the annotated chunks (and the joined
+VCF, if any).
 
 ## Evidence from the 833-sample run
 
-The original PGx run produced 287 chunks with 57,961,624 records in
-`sites.all` and 46,008,740 in `sites.pass`. All 46,008,740 PASS records received
-`ANN` with SnpEff 5.4a and `GRCh38.p14`.
-
-Staging uncompressed PGx VCFs on `tmpfs` caused Slurm memory failures. Moving
-temporaries to shared disk let the work finish, but 30 concurrent tasks made
-validation and compression slow. Eight concurrent tasks worked better in that
-run. The automated workflow uses compressed scratch and streaming to reduce
-temporary I/O. Benchmark the optimal concurrency on the target HPC with the
-new workflow and its storage setup.
+The PGx run produced 287 chunks with 57,961,624 records in `sites.all` and 46,008,740 in
+`sites.pass`. All 46,008,740 PASS records received `ANN` with SnpEff 5.4a and
+`GRCh38.p14`. In that run, staging the uncompressed VCFs on `tmpfs` caused Slurm memory
+failures: if `/tmp` of the nodes is in memory, the uncompressed chunk counts against the
+memory of the task (`beacon.annotate.mem_gb`).

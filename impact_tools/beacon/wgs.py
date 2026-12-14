@@ -3,6 +3,7 @@
 `beacon wgs prepare` lays out the service with the lablogs of the three steps::
 
     <service>/DOC/impact_tools_beacon.json   RESULTS/lablog_beacon_results  TMP/
+    <service>/RAW/<sample>.hard-filtered.gvcf.gz(.tbi)  REFERENCES/<fasta>(.fai)   (links)
     <service>/ANALYSIS/samples_id.txt  samples.tsv (linked by the GLnexus and PGx lablogs)
         lablog_wgs  lablog_glnexus  lablog_pgx  lablog_annotation
         ANALYSIS01_GLNEXUS/lablog  ANALYSIS02_PGX/lablog  ANALYSIS03_ANNOTATION/lablog
@@ -115,7 +116,7 @@ def prepare(
             _render(RESULTS_LABLOG, {"ANALYSIS_NAME": analysis.name}), encoding="utf-8"
         )
 
-    log.info("Service ready: %s (ANALYSIS, DOC, RESULTS, TMP)", service_dir)
+    log.info("Service ready: %s (ANALYSIS, DOC, RAW, REFERENCES, RESULTS, TMP)", service_dir)
     log.info("Next: cd %s && bash %s", analysis, WGS_LABLOG)
     return analysis
 
