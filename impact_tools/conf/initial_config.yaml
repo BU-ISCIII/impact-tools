@@ -202,16 +202,16 @@ beacon:
   glnexus:
     # `impact-tools beacon glnexus`: chunked GLnexus joint genotyping on Slurm.
     # Reference FASTA the gVCFs were called against; its .fai defines the chunks.
-    ref_fasta: null
+    ref_fasta: /data/ucct/bi/research/20261116_GOIMPACT_AB-MM-SM_C/REFERENCES/illumina-hg38-v1/hg38.fa
     # Singularity images (required).
-    glnexus_image: null
-    bcftools_image: null
+    glnexus_image: /data/ucct/bi/pipelines/singularity-images/glnexus_1.4.1.sif
+    bcftools_image: /data/ucct/bi/pipelines/singularity-images/bcftools-1.20--h8b25389_0.img
     # GLnexus YAML or preset name. null = bundled goe_dragen_unfiltered_allfields.yml.
     glnexus_config: null
     # Shared folder for the per-chunk work. null = <output-dir>/../TMP (service TMP).
     tmp_dir: null
     # Module loaded at the start of each task, e.g. singularity/3.7.1. null = none.
-    module_load: null
+    module_load: singularity/3.7.1
     chromosomes: chr1-chr22,chrX,chrY
     chunk_mb: 10
     padding: 5000
@@ -229,17 +229,17 @@ beacon:
   annotate:
     # `impact-tools beacon annotate-sites`: SnpEff annotation of the PGx sites on Slurm.
     # micromamba environment with snpEff (its bin/snpEff wrapper accepts -Xmx).
-    snpeff_env: null
+    snpeff_env: /data/ucct/bi/pipelines/micromamba/envs/snpeff_v5.4
     # null = the snpEff.config shipped in the environment (share/snpeff-*/).
     snpeff_config: null
     # SnpEff -dataDir with the genome database (<genome>/snpEffectPredictor.bin).
-    snpeff_data: null
+    snpeff_data: /data/ucct/bi/research/20261116_GOIMPACT_AB-MM-SM_C/REFERENCES/snpeff-5.4
     genome: GRCh38.p14
     java_heap: 8g
     # Singularity image with bcftools (compress and index the annotated chunks).
-    bcftools_image: null
+    bcftools_image: /data/ucct/bi/pipelines/singularity-images/bcftools-1.20--h8b25389_0.img
     # Module loaded at the start of each task, e.g. singularity/3.7.1. null = none.
-    module_load: null
+    module_load: singularity/3.7.1
     # Slurm resources per chunk task.
     partition: short_idx
     time: "04:00:00"
@@ -258,13 +258,13 @@ beacon:
     # (Snakefile.pypgx) on Slurm, from the beacon glnexus chunks.
     # Patched pgx_pilot v0.2.2 checkout (dtype=str in generate_groups.py,
     # extract_pgx_samples.py and generate_sex_map.py).
-    pgx_pilot_dir: null
+    pgx_pilot_dir: /data/ucct/bi/pipelines/pgx_pilot_v0.2.2
     # micromamba environment of pgx_pilot (env.yml): name or path.
-    pgx_env: null
+    pgx_env: /data/ucct/bi/pipelines/micromamba/envs/pgx_pilot
     # Downloaded PyPGx bundle (version of PYPGX_VERSION in Snakefile.pypgx).
-    pypgx_bundle: null
+    pypgx_bundle: /data/ucct/bi/pipelines/pypgx-bundle-0.27.0
     # Reference the gVCFs were called against.
-    ref_fasta: null
+    ref_fasta: /data/ucct/bi/research/20261116_GOIMPACT_AB-MM-SM_C/REFERENCES/illumina-hg38-v1/hg38.fa
     # Slurm resources, measured with 833 samples and 10 Mb chunks.
     af:
       partition: middle_idx
