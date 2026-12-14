@@ -1,0 +1,26 @@
+# lablog_pgx_results (impact-tools beacon pgx)
+# Run from the service RESULTS folder: links the PGx outputs into a delivery folder.
+# pgx_report.html and pgx_metrics.json are refreshed by _03_report_pgx.sh.
+DELIVERY_FOLDER="$(date '+%Y%m%d')_entrega01"
+
+mkdir -p "${DELIVERY_FOLDER}"/{af_sites,pypgx,reports}
+
+# Sites-only VCFs with AF per chunk (PASS and all)
+cd "${DELIVERY_FOLDER}/af_sites"
+ln -s ../../../ANALYSIS/*_ANALYSIS02_PGX/af/chunks/*/results/*.sites.pass.vcf.gz* .
+ln -s ../../../ANALYSIS/*_ANALYSIS02_PGX/af/chunks/*/results/*.sites.all.vcf.gz* .
+cd -
+
+# PyPGx results
+cd "${DELIVERY_FOLDER}/pypgx"
+ln -s ../../../ANALYSIS/*_ANALYSIS02_PGX/pypgx/results/pgx/merged_*.csv .
+cd -
+
+cd "${DELIVERY_FOLDER}/reports"
+ln -s ../../../ANALYSIS/*_ANALYSIS02_PGX/pgx_report.html .
+ln -s ../../../ANALYSIS/*_ANALYSIS02_PGX/pgx_metrics.json .
+cd -
+
+# Remove broken links (outputs that were not produced, e.g. --no-af or --no-pypgx)
+find "${DELIVERY_FOLDER}" -xtype l -delete
+find "${DELIVERY_FOLDER}" -type d -empty -delete

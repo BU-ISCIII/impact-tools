@@ -275,11 +275,22 @@ def write_scripts(
 
 
 ANALYSIS_TEMPLATE = "ANALYSIS03_ANNOTATION"
+RESULTS_LABLOG = "lablog_annotation_results"
 PGX_GLOB = "../*_ANALYSIS02_PGX"
 
 
+def _results_lablog(service_dir: Path) -> None:
+    """RESULTS/lablog_annotation_results: delivery lablog of this step alone (beacon wgs writes its own)."""
+    path = service_dir.resolve() / "RESULTS" / RESULTS_LABLOG
+    if path.exists():
+        log.info("Kept the existing %s", path)
+    else:
+        path.write_text(render_template(RESULTS_LABLOG, {}), encoding="utf-8")
+
+
 def setup_service(
-    *, service_dir: Path, input_path: Path | None, kind: str, concat: bool
+    *, service_dir: Path, input_path: Path | None, kind: str, concat: bool,
+    results_lablog: bool = True,
 ) -> Path:
     """`beacon annotate-sites prepare`: BU-ISCIII service layout with the lablogs.
 
@@ -323,6 +334,8 @@ def setup_service(
         render_template("lablog_annotation", values), encoding="utf-8"
     )
     (template / "lablog").write_text(render_template("annotate_lablog", values), encoding="utf-8")
+    if results_lablog:
+        _results_lablog(service_dir)
     log.info("Annotation: lablogs in %s", analysis)
     return template
 

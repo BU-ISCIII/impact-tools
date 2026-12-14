@@ -53,7 +53,7 @@ class PgxTests(unittest.TestCase):
         for *_, name in bed:
             for suffix in (".vcf.gz", ".vcf.gz.tbi", ".done"):
                 (self.glnexus / "chunks" / f"{name}{suffix}").write_text("x")
-        (self.glnexus / "samples_id.txt").write_text("001\n002\n003\n")
+        (self.glnexus.parent / "samples_id.txt").write_text("001\n002\n003\n")
         self.samples = self.root / "samples.tsv"
         self.samples.write_text("sample_id\tsex\tcountry_code\n001\tM\tES\n002\tF\tES\n")
 
@@ -80,7 +80,7 @@ class PgxTests(unittest.TestCase):
         (self.glnexus / "chunks" / "chr1_002.done").unlink()
         with self.assertLogs(pgx.log, "WARNING"):
             self.assertEqual(len(pgx.find_input_vcfs(self.glnexus)[0]), 3)
-        for name in ("chunks", "chunks.bed", "samples_id.txt"):
+        for name in ("chunks", "chunks.bed"):
             subprocess.run(["rm", "-r", str(self.glnexus / name)], check=True)
         (self.glnexus / "lablog").write_text("")
         with self.assertRaisesRegex(pgx.PgxError, "run bash lablog there first"):
@@ -119,6 +119,7 @@ class PgxTests(unittest.TestCase):
         self.assertEqual([p.name for p in template.iterdir()], ["lablog"])
         self.assertIn("glnexus=(../*_ANALYSIS01_GLNEXUS)", (template / "lablog").read_text())
         self.assertIn('mv ANALYSIS02_PGX "$(date', (service / "ANALYSIS" / "lablog_pgx").read_text())
+        subprocess.run(["bash", "-n", str(service / "RESULTS" / pgx.RESULTS_LABLOG)], check=True)
         result = subprocess.run(["bash", "lablog"], cwd=template, capture_output=True, text=True)
         self.assertIn("expected one ../*_ANALYSIS01_GLNEXUS folder", result.stderr)
 

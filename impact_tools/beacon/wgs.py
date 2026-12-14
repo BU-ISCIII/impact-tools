@@ -2,8 +2,8 @@
 
 `beacon wgs prepare` lays out the service with the lablogs of the three steps::
 
-    <service>/DOC/samples.tsv  DOC/impact_tools_beacon.json   RESULTS/lablog_beacon_results  TMP/
-    <service>/ANALYSIS/samples_id.txt
+    <service>/DOC/impact_tools_beacon.json   RESULTS/lablog_beacon_results  TMP/
+    <service>/ANALYSIS/samples_id.txt  samples.tsv (linked by the GLnexus and PGx lablogs)
         lablog_wgs  lablog_glnexus  lablog_pgx  lablog_annotation
         ANALYSIS01_GLNEXUS/lablog  ANALYSIS02_PGX/lablog  ANALYSIS03_ANNOTATION/lablog
 
@@ -18,7 +18,6 @@ from __future__ import annotations
 import logging
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,13 +87,15 @@ def prepare(
         glnexus.setup_service(
             service_dir=service_dir, input_path=gvcf_dir, samples_file=sample_ids,
             ref_fasta=ref_fasta, chromosomes=chromosomes, chunk_mb=chunk_mb, padding=padding,
+            samples_tsv=samples_tsv, results_lablog=False,
         )
     pgx.setup_service(
         service_dir=service_dir, input_path=None, samples_tsv=samples_tsv, ref_fasta=ref_fasta,
-        prefix=prefix, run_af=True, run_pypgx=run_pypgx,
+        prefix=prefix, run_af=True, run_pypgx=run_pypgx, results_lablog=False,
     )
     annotate_sites.setup_service(
-        service_dir=service_dir, input_path=None, kind="sites.pass", concat=concat
+        service_dir=service_dir, input_path=None, kind="sites.pass", concat=concat,
+        results_lablog=False,
     )
 
     values = {"VERSION": __version__, "ENV": sys.prefix}

@@ -20,18 +20,25 @@ GVCF_SUFFIX={{GVCF_SUFFIX}}
 TMP_DIR={{TMP_DIR}}
 GLNEXUS_IMAGE={{GLNEXUS_IMAGE}}
 GLNEXUS_CONFIG={{GLNEXUS_CONFIG}}
+GLNEXUS_CONFIG_XY={{GLNEXUS_CONFIG_XY}}
 BCFTOOLS_IMAGE={{BCFTOOLS_IMAGE}}
 CPUS={{CPUS}}
 GLNEXUS_MEM_GB={{GLNEXUS_MEM_GB}}
 
 CHUNKS="$ANALYSIS_DIR/chunks.bed"
-SAMPLES="$ANALYSIS_DIR/samples_id.txt"
+SAMPLES={{SAMPLES}}
+SAMPLES_TSV={{SAMPLES_TSV}}
 OUT="$ANALYSIS_DIR/chunks"
 SING="singularity exec {{BINDS}}"
 BCF="$SING $BCFTOOLS_IMAGE bcftools"
 
 # Chunk of this task: line SLURM_ARRAY_TASK_ID of chunks.bed
 read -r chrom start end region pad_start pad_end < <(sed -n "${SLURM_ARRAY_TASK_ID}p" "$CHUNKS")
+# chrX/chrY: DRAGEN writes haploid calls for males, so their config has no GP, PL, PRI, SPL
+case "$chrom" in
+    chrX|chrY) config="$GLNEXUS_CONFIG_XY" ;;
+    *) config="$GLNEXUS_CONFIG" ;;
+esac
 work="$TMP_DIR/glnexus_${region}_${SLURM_ARRAY_JOB_ID}"
 rm -rf "$work"
 mkdir -p "$work/gvcfs"
@@ -39,7 +46,7 @@ trap 'rm -rf -- "$work"' EXIT
 rm -f "$OUT/$region.done"
 printf '%s\t%s\t%s\n' "$chrom" "$pad_start" "$pad_end" > "$work/region.bed"
 n_samples=$(wc -l < "$SAMPLES")
-echo "GLnexus $region: core $chrom:$start-$end, padded $pad_start-$pad_end, $n_samples samples, $(hostname)"
+echo "GLnexus $region: core $chrom:$start-$end, padded $pad_start-$pad_end, $n_samples samples, config $(basename "$config"), $(hostname)"
 start_t=$(date +%s)
 
 # 1. Padded region of each gVCF (GLnexus loads whole files; --bed only limits the genotyping)
@@ -51,7 +58,7 @@ extract_end=$(date +%s)
 
 # 2. GLnexus on the padded region
 $SING "$GLNEXUS_IMAGE" glnexus_cli \
-    --config "$GLNEXUS_CONFIG" \
+    --config "$config" \
     --bed "$work/region.bed" \
     --dir "$work/db" \
     --threads "$CPUS" \
@@ -66,9 +73,38 @@ $BCF view --threads $(( CPUS > 1 ? CPUS - 1 : 1 )) -i "POS > $start && POS <= $e
     -O z -o "$partial" "$work/cohort.bcf"
 $BCF index -t "$partial"
 
-# 4. The joint VCF must have exactly the samples of samples_id.txt
+# 3b. chrX/chrY: DRAGEN calls males haploid there and GLnexus writes those calls as ./N
+#     (diploid with an empty allele). Write them as N/N, like their 0/0, the diploid form
+#     that pgx_pilot fix_ploidy turns into haploid (from ./N it would keep the empty allele).
+case "$chrom" in
+    chrX|chrY)
+        awk -F'\t' '$2 == "M" {print $1}' "$SAMPLES_TSV" > "$work/males.txt"
+        $BCF view "$partial" \
+            | awk -v males="$work/males.txt" '
+                BEGIN { FS = OFS = "\t"; while ((getline s < males) > 0) is_male[s] = 1 }
+                /^##/ { print; next }
+                /^#CHROM/ { for (i = 10; i <= NF; i++) if ($i in is_male) col[++n] = i; print; next }
+                {
+                    for (k = 1; k <= n; k++) {
+                        i = col[k]
+                        if (match($i, /^\.\/[0-9]+/)) {
+                            a = substr($i, 3, RLENGTH - 2); $i = a "/" a substr($i, RLENGTH + 1)
+                        } else if (match($i, /^[0-9]+\/\./)) {
+                            a = substr($i, 1, RLENGTH - 2); $i = a "/" a substr($i, RLENGTH + 1)
+                        }
+                    }
+                    print
+                }' \
+            | $BCF view -O z -o "$work/males_fixed.vcf.gz"
+        mv "$work/males_fixed.vcf.gz" "$partial"
+        $BCF index -f -t "$partial"
+        echo "GLnexus $region: haploid calls of $(wc -l < "$work/males.txt") male(s) written as N/N"
+        ;;
+esac
+
+# 4. The joint VCF must have exactly the samples of $SAMPLES
 if ! diff <(sort "$SAMPLES") <($BCF query -l "$partial" | sort) > "$work/samples.diff"; then
-    echo "ERROR: the samples of $region differ from samples_id.txt" >&2
+    echo "ERROR: the samples of $region differ from $SAMPLES" >&2
     cat "$work/samples.diff" >&2
     exit 1
 fi

@@ -1,12 +1,12 @@
 """The two pgx_pilot workflows on Slurm from GLnexus joint VCFs, BU-ISCIII lablog style.
 
-`beacon pgx prepare` (setup_service) lays out the service: DOC/samples.tsv,
+`beacon pgx prepare` (setup_service) lays out the service: ANALYSIS/samples.tsv,
 ANALYSIS/lablog_pgx (mv ANALYSIS02_PGX <DATE>_ANALYSIS02_PGX) and
 ANALYSIS/ANALYSIS02_PGX/lablog. `bash lablog` inside the dated folder runs
 `beacon pgx scripts` (write_scripts), which validates the patched pgx_pilot
 checkout and its micromamba environment and writes::
 
-    samples.tsv  samples_id.txt  pgx_metrics.json  pgx_report.html
+    samples.tsv (link to ../samples.tsv)  samples_id.txt  pgx_metrics.json  pgx_report.html
     pgx_af.sbatch  pypgx.sbatch
     _00_test_pgx.sh  _01_pgx.sh  _02_status_pgx.sh  _03_report_pgx.sh
     logs/
@@ -156,6 +156,12 @@ def find_input_vcfs(input_path: Path) -> tuple[list[InputVcf], Path | None]:
     if errors:
         raise PgxError(f"{len(errors)} input problem(s): " + "; ".join(errors[:20]))
     return [InputVcf(v.name, v.path.resolve()) for v in vcfs], bed
+
+
+def _sheet_text(samples: list[Sample]) -> str:
+    return "sample_id\tsex\tcountry_code\n" + "".join(
+        f"{s.sample_id}\t{s.sex}\t{s.country_code}\n" for s in samples
+    )
 
 
 def parse_samples_tsv(path: Path) -> list[Sample]:
@@ -376,7 +382,7 @@ def write_scripts(
     """`beacon pgx scripts` (run by the lablog): work folders and Slurm scripts.
 
     Writes into analysis_dir, the dated PGx folder. Submits nothing. With a beacon
-    glnexus folder as input, the samples are checked against its samples_id.txt.
+    glnexus folder as input, the samples are checked against ../samples_id.txt (the ones it genotyped).
     """
     if not (run_af or run_pypgx):
         raise PgxError("--no-af and --no-pypgx together leave nothing to run")
@@ -423,7 +429,10 @@ def write_scripts(
     vcfs, chunk_bed = find_input_vcfs(input_path)
     samples = parse_samples_tsv(samples_tsv)
     if chunk_bed is not None:
-        source = input_path / "samples_id.txt"
+        # beacon glnexus genotypes the samples of ANALYSIS/samples_id.txt
+        source = input_path.parent / "samples_id.txt"
+        if not source.is_file():
+            raise PgxError(f"{source} not found: the samples genotyped by {input_path.name}")
         in_vcf = [line for line in source.read_text().splitlines() if line]
     else:
         source = vcfs[0].path
@@ -445,11 +454,12 @@ def write_scripts(
     date = match.group(1) if match else dt.date.today().strftime("%Y%m%d")
     (analysis / "logs").mkdir(exist_ok=True)
 
-    (analysis / "samples.tsv").write_text(
-        "sample_id\tsex\tcountry_code\n"
-        + "".join(f"{s.sample_id}\t{s.sex}\t{s.country_code}\n" for s in samples),
-        encoding="utf-8",
-    )
+    # pgx_pilot sample_info: the lablog links ../samples.tsv here; another sheet is copied
+    sheet = analysis / "samples.tsv"
+    if not (sheet.exists() and sheet.samefile(samples_tsv)):
+        if sheet.is_symlink():
+            sheet.unlink()  # never write through a link into the service sheet
+        sheet.write_text(_sheet_text(samples), encoding="utf-8")
     (analysis / "samples_id.txt").write_text(
         "".join(f"{s.sample_id}\n" for s in samples), encoding="utf-8"
     )
@@ -606,7 +616,17 @@ def write_scripts(
 
 
 ANALYSIS_TEMPLATE = "ANALYSIS02_PGX"
+RESULTS_LABLOG = "lablog_pgx_results"
 GLNEXUS_GLOB = "../*_ANALYSIS01_GLNEXUS"
+
+
+def _results_lablog(service_dir: Path) -> None:
+    """RESULTS/lablog_pgx_results: delivery lablog of this step alone (beacon wgs writes its own)."""
+    path = service_dir.resolve() / "RESULTS" / RESULTS_LABLOG
+    if path.exists():
+        log.info("Kept the existing %s", path)
+    else:
+        path.write_text(render_template(RESULTS_LABLOG, {}), encoding="utf-8")
 
 
 def setup_service(
@@ -618,10 +638,11 @@ def setup_service(
     prefix: str,
     run_af: bool,
     run_pypgx: bool,
+    results_lablog: bool = True,
 ) -> Path:
     """`beacon pgx prepare`: BU-ISCIII service layout with the PGx lablogs.
 
-    Copies the sample sheet to DOC/samples.tsv and writes ANALYSIS/lablog_pgx (mv
+    Copies the sample sheet to ANALYSIS/samples.tsv and writes ANALYSIS/lablog_pgx (mv
     ANALYSIS02_PGX to its dated name) and ANALYSIS/ANALYSIS02_PGX/lablog. Without
     input_path (beacon wgs) the lablog takes the dated GLnexus folder of the same
     ANALYSIS (../*_ANALYSIS01_GLNEXUS). Returns the template folder.
@@ -640,14 +661,10 @@ def setup_service(
         raise PgxError(f"{analysis} already has the PGx lablogs: run bash lablog_pgx there")
     for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
         (service_dir / folder).mkdir(parents=True, exist_ok=True)
-    sheet = service_dir.resolve() / "DOC" / "samples.tsv"
-    text = "sample_id\tsex\tcountry_code\n" + "".join(
-        f"{s.sample_id}\t{s.sex}\t{s.country_code}\n" for s in samples
-    )
+    sheet = analysis / "samples.tsv"
     if sheet.exists() and parse_samples_tsv(sheet) != samples:
         raise PgxError(f"{sheet} already exists with other samples")
-    if not sheet.exists():
-        sheet.write_text(text, encoding="utf-8")
+    sheet.write_text(_sheet_text(samples), encoding="utf-8")  # same samples, written as pgx_pilot reads them
     template.mkdir()
 
     if input_path is None:
@@ -677,6 +694,8 @@ def setup_service(
     }
     (analysis / "lablog_pgx").write_text(render_template("lablog_pgx", values), encoding="utf-8")
     (template / "lablog").write_text(render_template("pgx_lablog", values), encoding="utf-8")
+    if results_lablog:
+        _results_lablog(service_dir)
     log.info("PGx: %d samples in %s, lablogs in %s", len(samples), sheet, analysis)
     return template
 
