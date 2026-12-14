@@ -78,12 +78,12 @@
       "verify_tls": false
     },
     "glnexus": {
-      "ref_fasta": null,
-      "glnexus_image": null,
-      "bcftools_image": null,
+      "ref_fasta": "/data/ucct/bi/research/20261116_GOIMPACT_AB-MM-SM_C/REFERENCES/illumina-hg38-v1/hg38.fa",
+      "glnexus_image": "/data/ucct/bi/pipelines/singularity-images/glnexus_1.4.1.sif",
+      "bcftools_image": "/data/ucct/bi/pipelines/singularity-images/bcftools-1.20--h8b25389_0.img",
       "glnexus_config": null,
       "tmp_dir": null,
-      "module_load": null,
+      "module_load": "singularity/3.7.1",
       "chromosomes": "chr1-chr22,chrX,chrY",
       "chunk_mb": 10,
       "padding": 5000,
@@ -96,13 +96,13 @@
       "gb_per_mb_per_sample": 0.003
     },
     "annotate": {
-      "snpeff_env": null,
+      "snpeff_env": "/data/ucct/bi/pipelines/micromamba/envs/snpeff_v5.4",
       "snpeff_config": null,
-      "snpeff_data": null,
+      "snpeff_data": "/data/ucct/bi/research/20261116_GOIMPACT_AB-MM-SM_C/REFERENCES/snpeff-5.4",
       "genome": "GRCh38.p14",
       "java_heap": "8g",
-      "bcftools_image": null,
-      "module_load": null,
+      "bcftools_image": "/data/ucct/bi/pipelines/singularity-images/bcftools-1.20--h8b25389_0.img",
+      "module_load": "singularity/3.7.1",
       "partition": "short_idx",
       "time": "04:00:00",
       "cpus": 2,
@@ -116,10 +116,10 @@
       }
     },
     "pgx": {
-      "pgx_pilot_dir": null,
-      "pgx_env": null,
-      "pypgx_bundle": null,
-      "ref_fasta": null,
+      "pgx_pilot_dir": "/data/ucct/bi/pipelines/pgx_pilot_v0.2.2",
+      "pgx_env": "/data/ucct/bi/pipelines/micromamba/envs/pgx_pilot",
+      "pypgx_bundle": "/data/ucct/bi/pipelines/pypgx-bundle-0.27.0",
+      "ref_fasta": "/data/ucct/bi/research/20261116_GOIMPACT_AB-MM-SM_C/REFERENCES/illumina-hg38-v1/hg38.fa",
       "af": {
         "partition": "middle_idx",
         "time": "2-00:00:00",
