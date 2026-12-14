@@ -32,6 +32,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from impact_tools import __version__
+from impact_tools.beacon.glnexus import SERVICE_FOLDERS
 
 log = logging.getLogger(__name__)
 
@@ -309,7 +310,7 @@ def setup_service(
         raise AnnotateError(
             f"{analysis} already has the annotation lablogs: run bash lablog_annotation there"
         )
-    for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
+    for folder in SERVICE_FOLDERS:
         (service_dir / folder).mkdir(parents=True, exist_ok=True)
     template.mkdir()
 

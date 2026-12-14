@@ -10,39 +10,37 @@ flowchart LR
 
 CLI["Beacon CLI"]
 
+LIFTOVER["VCF liftover"]
+PRE["VCF preprocessing on Slurm: GLnexus → PGx → SnpEff"]
+METADATA["Prepare metadata CSVs (DRAGEN → RI-tools CSVs)"]
 INGEST["Dataset and variant ingestion"]
 DATASET["Register dataset in MongoDB"]
 VARIANTS["Ingest variants into a dataset"]
-LIFTOVER["VCF liftover"]
-PGX["PGx AF/QC pipeline"]
-METADATA["Prepare metadata CSVs (DRAGEN → RI-tools CSVs)"]
 
-SERVICES["Shared services: MongoDB, Beacon API, RI-tools, Registry"]
 RESOURCES["Resources: Snakefile and templates"]
+SERVICES["Shared services: MongoDB, Beacon API, RI-tools, Registry"]
 REPORTS["Reports and validation"]
 
-CLI --> |"impact-tools beacon ingest"| INGEST
 CLI --> |"impact-tools beacon liftover"| LIFTOVER
-CLI --> |"impact-tools beacon pgx"| PGX
+CLI --> |"impact-tools beacon wgs / glnexus / pgx / annotate-sites"| PRE
 CLI --> |"impact-tools beacon prepare-metadata"| METADATA
+CLI --> |"impact-tools beacon ingest"| INGEST
 
 INGEST --> |"dataset"| DATASET
 INGEST --> |"variants"| VARIANTS
 
 METADATA --> |"--metadata-dir CSVs"| DATASET
 
+LIFTOVER --> RESOURCES
+PRE --> RESOURCES
+
 DATASET --> SERVICES
 VARIANTS --> SERVICES
 
-LIFTOVER --> RESOURCES
-PGX --> RESOURCES
-
-LIFTOVER --> |"GRCh38 clean VCFs"| PGX
-
+LIFTOVER --> REPORTS
+PRE --> REPORTS
 DATASET --> REPORTS
 VARIANTS --> REPORTS
-LIFTOVER --> REPORTS
-PGX --> REPORTS
 ```
 
 
@@ -59,7 +57,8 @@ pip install -e .
 ### External tools
 
 - **beacon2-ri-tools-v2** — installed as a Git dependency (see `pyproject.toml`). The `genomicVariations_vcf` module must be importable from the environment where impact-tools runs.
-- **Docker / Podman** — required by `liftover` (CrossMap, bcftools) and by `pgx` (GLnexus, pgx_pilot) when running with the `local` executor.
+- **Docker / Podman** — required by `liftover` (CrossMap, bcftools).
+- **Slurm, Singularity and the HPC tools** — required by the VCF preprocessing (`glnexus`, `pgx`, `annotate-sites`, `wgs`); see [VCF preprocessing for Beacon on the HPC](wgs.md).
 
 Beacon ingestion talks to the deployment directly over PyMongo and the Beacon HTTP API. It does **not** open SSH connections, run remote `podman exec` commands, edit remote YAML files, or restart the API container.
 
@@ -100,26 +99,12 @@ Beacon configuration lives under the `beacon` key in `~/.impact_tools/extra_conf
       "base_url": "http://<beacon-api-host>:<port>",
       "timeout_seconds": 30,
       "verify_tls": true
-    },
-    "pgx": {
-      "ref_fasta": "/refs/GRCh38.fa",
-      "output_dir": "/results/pgx",
-      "pgx_image": "/images/pgx_pilot_v1.sif",
-      "glnexus_image": "/images/glnexus_v1.4.1.sif",
-      "executor": "hpc",
-      "glnexus_config": "gatk",
-      "snakemake_jobs": 8,
-      "pypgx_snakefile": null,
-      "slurm": {
-        "time_limit": "48:00:00",
-        "memory": "64G",
-        "cpus": 16,
-        "extra_args": []
-      }
     }
   }
 }
 ```
+
+The `glnexus`, `pgx` and `annotate` sections hold the tool paths and Slurm resources of the VCF preprocessing. See the [configuration reference](wgs.md#configuration-reference).
 
 The MongoDB password must **not** be stored in the config file. Set it through the environment variable instead:
 
@@ -463,83 +448,20 @@ The command first checks genome builds of all input VCFs. If all are already GRC
 ```
 
 
-## PGx
+## VCF preprocessing (GLnexus, PGx, SnpEff)
 
-For genome-wide processing, see [WGS cohort preprocessing on Slurm](wgs.md).
-For completed PGx PASS chunks, see [SnpEff annotation and concatenation on Slurm](annotated-sites.md).
-For a Spanish walkthrough of inputs and outputs, see [Flujo de archivos WGS](LEAME.md).
+From one DRAGEN gVCF per sample to annotated sites-only VCFs for the Beacon ingest:
 
-Runs the pgx_pilot AF/QC pipeline over a cohort of DRAGEN gVCF files. It performs joint genotyping with GLnexus, validates the resulting multi-sample VCF, and executes the Snakemake AF/QC (and optional PyPGx) workflows inside a container.
+| Command | Step |
+| --- | --- |
+| `impact-tools beacon glnexus` | Joint genotyping with GLnexus, in 10 Mb chunks. |
+| `impact-tools beacon pgx` | pgx_pilot AF/QC per chunk and PyPGx. |
+| `impact-tools beacon annotate-sites` | SnpEff `INFO/ANN` per chunk. |
+| `impact-tools beacon wgs` | The three steps chained with Slurm dependencies. |
 
-With `--executor local` the pipeline runs directly via Docker (the pgx_pilot image defaults to `ghcr.io/genome-of-europe/pgx_pilot:latest`). With `--executor hpc` an `sbatch` script is generated for SLURM using Singularity; submit it manually (or with `--dry-run` it is only written, not submitted).
-
-```bash
-# Run locally (Docker); pgx_image defaults to the public ghcr image
-impact-tools beacon pgx \
-  --samples-tsv /data/IMPACT_BATCH_001.samples.tsv \
-  --gvcf-dir /data/gvcfs/ \
-  --ref-fasta /refs/GRCh38.fa
-
-# Prepare the workspace + launcher without running/submitting (e.g. for local execution in WS)
-impact-tools beacon pgx \
-  --samples-tsv /data/IMPACT_BATCH_001.samples.tsv \
-  --gvcf-list /data/batch001.list \
-  --executor local \
-  --dry-run
-```
-
-Exactly one gVCF source is required: `--gvcf-dir` (recursive scan for `*.hard-filtered.gvcf.gz`) or `--gvcf-list` (explicit `sample_id<TAB>path` file). `--release-id` is auto-derived from the TSV filename when omitted (e.g. `IMPACT_BATCH_001.samples.tsv` → `IMPACT_BATCH_001`); each run is a release numbered `<base>_BATCHNNN`.
-
-Only `--ref-fasta` is required (or `beacon.pgx.ref_fasta`). For `--executor local` the pgx_pilot image defaults to the public ghcr image; for `--executor hpc` a local `.sif` must be given via `--pgx-image` / `beacon.pgx.pgx_image`. `output_dir` defaults to the current directory. Remaining infrastructure (`glnexus_image`, `slurm` settings, ...) is read from config.
-
-### Key options
-
-| Option | Description |
-|---|---|
-| `--samples-tsv` | Tab-separated sample metadata: `sample_id`, `sex`, `country_code`[, `batch_id`[, `ancestry_group`]]. Required. |
-| `--gvcf-dir` | Directory searched recursively for `*.hard-filtered.gvcf.gz` files (DRAGEN output). |
-| `--gvcf-list` | File listing `sample_id<TAB>gvcf_path` entries (one per line). |
-| `--release-id` | Release identifier. Auto-derived from the `--samples-tsv` filename if omitted. |
-| `--executor` | `local` (Docker) or `hpc` (SLURM sbatch via Singularity). Defaults to `beacon.pgx.executor`, else `local`. |
-| `--ref-fasta` | Reference genome FASTA. Required (or set `beacon.pgx.ref_fasta`). |
-| `--pgx-image` | pgx_pilot container image. Optional for `--executor local` (defaults to `ghcr.io/genome-of-europe/pgx_pilot:latest`); a `.sif` path is required for `--executor hpc`. May be set via `beacon.pgx.pgx_image`. |
-| `-o/--output-dir` | Root output directory (`pgx_runs/` is created inside). Defaults to `beacon.pgx.output_dir`, else current directory. |
-| `--dry-run` | Prepare the workspace and launcher script, then stop. |
-| `--force` | Remove an existing workspace and start fresh (needed to reuse a `--release-id`). |
-| `--pypgx` | Enable the optional PyPGx pharmacogenomics sub-workflow (PyPGx v0.27.0; downloads its bundle from GitHub, so the running node needs internet). |
-| `--cleanup` | Remove the `results/temp` scratch intermediates after a successful run (prompts unless `--force`). |
-| `--no-report` | Skip HTML report generation (metrics JSON always written). |
-
-### What the generated script does
-
-1. **GLnexus joint genotyping** — all gVCFs are joint-genotyped into a single multi-sample VCF, restricted to the bundled pharmacogene `targets.bed`.
-2. **Sample validation** — the VCF sample list is diffed against `expected_samples.txt`; the script aborts on mismatch.
-3. **Resource staging** — verbatim upstream files (`ploidy_rules.txt`, `generate_sex_map.py`, and the PyPGx gene list/scripts when `--pypgx`) are copied out of the pinned pgx_pilot image into the workspace.
-4. **Snakemake AF/QC pipeline** — chromosome-name harmonisation, normalisation + exact-duplicate removal, allele-frequency/HWE/missingness tagging, genotype masking, sex-aware ploidy correction (`bcftools +fixploidy`), and variant QC tagging. Sites with no observed alternate allele after masking are tagged `FAIL_AC` and kept out of `sites.pass`. The exported `sites.pass` is checked for Beacon-invalid (e.g. lowercase) alleles and the run fails if any are found. Produces a sites-only PASS VCF ready for Beacon ingestion.
-5. **PyPGx** (optional, `--pypgx`) — per-sample pharmacogenomic allele, genotype and phenotype calls.
-6. **Cleanup** (optional, `--cleanup`) — removes the `results/temp` scratch intermediates. Runs only after the steps above succeed, so failures leave the temp files in place for debugging.
-
-### Artifacts
-
-```
-<output-dir>/
-  pgx_runs/<release_id>/
-    config.yaml
-    manifests/
-      samples.tsv
-      gvcfs.list
-      glnexus_inputs.list
-      expected_samples.txt
-      batch.json
-    slurm/pgx_<release_id>.sbatch        ← .sh for --executor local
-    data/<release_id>.joint.vcf.gz       ← GLnexus multi-sample VCF
-    results/<release_id>.sites.pass.vcf.gz   ← sites-only, PASS QC, with AF (Beacon-ready)
-    results/<release_id>.sites.all.vcf.gz    ← sites-only, all variants (incl. FAIL_* tagged)
-    results/<release_id>.full_sample_data.vcf.gz   ← per-sample genotypes with QC_STATUS
-    results/pgx/                         ← PyPGx CSVs (when --pypgx is used)
-    logs/                                ← SLURM stdout/stderr, metrics JSON and HTML report
-```
-
+- [VCF preprocessing for Beacon on the HPC](wgs.md): full guide.
+- [SnpEff annotation on its own](annotated-sites.md).
+- [Resumen en español](LEAME.md).
 
 ## Local SQLite registry
 

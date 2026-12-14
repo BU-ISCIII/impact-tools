@@ -13,7 +13,7 @@ for name in ANALYSIS01_GLNEXUS ANALYSIS02_PGX ANALYSIS03_ANNOTATION; do
             continue
         fi
         bash "$step"/_02_status_*.sh | grep -v '^HTML report'
-        failed=$(grep -l -E '^ERROR|Error in rule|slurmstepd: error|CANCELLED' "$step"/logs/*.log 2>/dev/null || true)
+        failed=$(grep -l -E '^ERROR|\[error\]|Error in rule|slurmstepd: error|CANCELLED' "$step"/logs/*.log 2>/dev/null || true)
         if [ -n "$failed" ]; then
             echo "  logs with errors ($(echo "$failed" | wc -l)): $(echo "$failed" | tail -5 | xargs -n1 basename | tr '\n' ' ')"
         fi
