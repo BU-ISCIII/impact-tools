@@ -1,0 +1,15 @@
+# lablog_annotation_results (impact-tools beacon annotate-sites)
+# Run from the service RESULTS folder: links the annotated VCFs into a delivery folder.
+DELIVERY_FOLDER="$(date '+%Y%m%d')_entrega01"
+
+mkdir -p "${DELIVERY_FOLDER}/annotated_sites"
+
+# SnpEff-annotated sites (chunks for the Beacon ingest; the concat only with --concat)
+cd "${DELIVERY_FOLDER}/annotated_sites"
+ln -s ../../../ANALYSIS/*_ANALYSIS03_ANNOTATION/chunks/*/*.annotated.vcf.gz* .
+ln -s ../../../ANALYSIS/*_ANALYSIS03_ANNOTATION/concat/*.annotated.vcf.gz* .
+cd -
+
+# Remove broken links (outputs that were not produced)
+find "${DELIVERY_FOLDER}" -xtype l -delete
+find "${DELIVERY_FOLDER}" -type d -empty -delete

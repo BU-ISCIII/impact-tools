@@ -4,16 +4,19 @@
 
     <service>/ANALYSIS/samples_id.txt
     <service>/ANALYSIS/lablog_glnexus            mv ANALYSIS01_GLNEXUS <DATE>_ANALYSIS01_GLNEXUS
-    <service>/ANALYSIS/ANALYSIS01_GLNEXUS/lablog <service>/DOC  RESULTS  TMP
+    <service>/ANALYSIS/ANALYSIS01_GLNEXUS/lablog <service>/DOC  TMP
+    <service>/RESULTS/lablog_glnexus_results     (not with beacon wgs, it has its own)
 
 `bash lablog` inside the dated folder runs `beacon glnexus scripts` (write_scripts)::
 
-    chunks.bed  samples_id.txt  glnexus_config.yml
+    chunks.bed  glnexus_config.yml  glnexus_config_chrXY.yml   (samples: ../samples_id.txt)
     glnexus.sbatch  _01_glnexus.sh  _02_status_glnexus.sh
     logs/  chunks/<chunk>.vcf.gz(.tbi)  chunks/<chunk>.timing.tsv  chunks/<chunk>.done
 
 Each array task genotypes the padded chunk and keeps the records whose POS falls
 inside the core chunk, so the chunk VCFs never overlap and need no merging.
+On chrX/chrY (glnexus_config_chrXY.yml, see PLOIDY_FIELDS) the haploid calls of the males
+of the sample sheet, which GLnexus writes as ./N, are written as N/N.
 """
 
 from __future__ import annotations
@@ -38,6 +41,13 @@ ALLOWED_CHROMOSOMES = tuple(f"chr{i}" for i in range(1, 23)) + ("chrX", "chrY")
 GVCF_SUFFIXES = (".hard-filtered.gvcf.gz", ".g.vcf.gz", ".gvcf.gz")
 DIR_SUFFIX = ".hard-filtered.gvcf.gz"
 DEFAULT_GLNEXUS_CONFIG = "goe_dragen_unfiltered_allfields.yml"
+# DRAGEN calls males haploid on chrX/chrY outside the PARs, and then writes these FORMAT
+# fields with the haploid number of values; GLnexus expects the diploid one and stops.
+PLOIDY_FIELDS = ("GP", "PL", "PRI", "SPL")
+XY_CONFIG = "glnexus_config_chrXY.yml"
+# GLnexus writes those haploid calls as ./N; glnexus.sbatch writes them as N/N for the males
+# of the sample sheet (sample_id <TAB> sex <TAB> ...), so it is needed with chrX or chrY.
+SEX_CHROMOSOMES = ("chrX", "chrY")
 TMP_SAFETY = 0.70  # use at most this fraction of the free TMP space
 
 _SAMPLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -348,10 +358,59 @@ def render_template(name: str, values: dict[str, str]) -> str:
     return text
 
 
-def _glnexus_config(value: str | None, analysis_dir: Path) -> tuple[str, Path | None]:
-    """Copy the YAML into the analysis folder (or keep a GLnexus preset name)."""
+def read_sexes(path: Path) -> dict[str, str]:
+    """Sample sheet: sample_id <TAB> sex (M/F) [<TAB> ...]; header optional."""
+    sexes: dict[str, str] = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = [field.strip() for field in line.split("\t")]
+        if not fields[0] or (number == 1 and fields[0].lower() == "sample_id"):
+            continue
+        if len(fields) < 2 or fields[1] not in ("M", "F"):
+            raise GlnexusError(f"{path}:{number}: expected sample_id <TAB> sex (M or F)")
+        sexes[fields[0]] = fields[1]
+    return sexes
+
+
+def check_sexes(chromosomes: tuple[str, ...], samples_tsv: Path | None,
+                sample_ids: list[str]) -> Path | None:
+    """With chrX/chrY every genotyped sample needs its sex in the sample sheet."""
+    if not set(chromosomes) & set(SEX_CHROMOSOMES):
+        return None
+    if samples_tsv is None:
+        raise GlnexusError(
+            "chrX/chrY need the sex of each sample: --samples-tsv (sample_id <TAB> sex <TAB> ...)"
+        )
+    sexes = read_sexes(samples_tsv)
+    missing = [sample for sample in sample_ids if sample not in sexes]
+    if missing:
+        raise GlnexusError(
+            f"{len(missing)} sample(s) without sex in {samples_tsv}: {', '.join(missing[:10])}"
+        )
+    return samples_tsv.resolve()
+
+
+def without_ploidy_fields(text: str) -> str:
+    """GLnexus YAML without the liftover fields of PLOIDY_FIELDS (for chrX and chrY)."""
+    entry = re.compile(r"^(\s*)- orig_names:\s*\[([^\]]*)\]")
+    kept, skip, indent = [], False, 0
+    for line in text.splitlines(keepends=True):
+        match = entry.match(line)
+        if match:
+            names = {name.strip() for name in match.group(2).split(",")}
+            skip = bool(names & set(PLOIDY_FIELDS))
+            indent = len(match.group(1))
+        elif skip and line.strip() and len(line) - len(line.lstrip()) <= indent:
+            skip = False  # back at the list level or above: the entry is over
+        if not skip:
+            kept.append(line)
+    return "".join(kept)
+
+
+def _glnexus_config(value: str | None, analysis_dir: Path) -> tuple[str, str, Path | None]:
+    """Copy the YAML into the analysis folder, plus its chrX/chrY version without the
+    PLOIDY_FIELDS. A GLnexus preset name (e.g. "gatk") is used for every chromosome."""
     if value and not value.endswith((".yml", ".yaml")) and "/" not in value:
-        return value, None  # built-in GLnexus preset, e.g. "gatk"
+        return value, value, None
     if value:
         source = Path(value).expanduser()
         if not source.is_file():
@@ -363,10 +422,13 @@ def _glnexus_config(value: str | None, analysis_dir: Path) -> tuple[str, Path | 
         ).read_text(encoding="utf-8")
     target = analysis_dir / "glnexus_config.yml"
     target.write_text(text, encoding="utf-8")
-    return str(target), target
+    xy_target = analysis_dir / XY_CONFIG
+    xy_target.write_text(without_ploidy_fields(text), encoding="utf-8")
+    return str(target), str(xy_target), target
 
 
 ANALYSIS_TEMPLATE = "ANALYSIS01_GLNEXUS"
+RESULTS_LABLOG = "lablog_glnexus_results"
 
 
 def _folder_date(folder: Path) -> str:
@@ -384,6 +446,15 @@ def _write_once(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _results_lablog(service_dir: Path) -> None:
+    """RESULTS/lablog_glnexus_results: delivery lablog of this step alone (beacon wgs writes its own)."""
+    path = service_dir.resolve() / "RESULTS" / RESULTS_LABLOG
+    if path.exists():
+        log.info("Kept the existing %s", path)
+    else:
+        path.write_text(render_template(RESULTS_LABLOG, {}), encoding="utf-8")
+
+
 def setup_service(
     *,
     service_dir: Path,
@@ -394,19 +465,24 @@ def setup_service(
     chunk_mb: int,
     padding: int,
     sample_ids: list[str] | None = None,
+    samples_tsv: Path | None = None,
+    results_lablog: bool = True,
 ) -> Path:
     """`beacon glnexus prepare`: BU-ISCIII service layout with the GLnexus lablogs.
 
-    Writes ANALYSIS/samples_id.txt, ANALYSIS/lablog_glnexus (mv ANALYSIS01_GLNEXUS
-    to its dated name) and ANALYSIS/ANALYSIS01_GLNEXUS/lablog, which writes the
-    Slurm scripts when it is run inside the dated folder. Returns the template folder.
+    Writes ANALYSIS/samples_id.txt (and ANALYSIS/samples.tsv with chrX/chrY),
+    ANALYSIS/lablog_glnexus (mv ANALYSIS01_GLNEXUS to its dated name) and
+    ANALYSIS/ANALYSIS01_GLNEXUS/lablog, which writes the Slurm scripts when it is run
+    inside the dated folder. Returns the template folder.
     """
     fai = Path(f"{ref_fasta}.fai")
     if not fai.is_file():
         raise GlnexusError(f"Reference index not found: {fai}")
-    make_chunks(read_fai(fai), parse_chromosomes(chromosomes), chunk_mb, padding)
+    chroms = parse_chromosomes(chromosomes)
+    make_chunks(read_fai(fai), chroms, chunk_mb, padding)
     gvcf_dir, _, found = find_gvcfs(input_path, samples_file)
     sample_ids = sample_ids or found
+    sheet = check_sexes(chroms, samples_tsv, sample_ids)
 
     analysis = service_dir.resolve() / "ANALYSIS"
     template = analysis / ANALYSIS_TEMPLATE
@@ -417,6 +493,13 @@ def setup_service(
     for folder in ("ANALYSIS", "DOC", "RESULTS", "TMP"):
         (service_dir / folder).mkdir(parents=True, exist_ok=True)
     _write_once(analysis / "samples_id.txt", "".join(f"{s}\n" for s in sample_ids))
+    if sheet is not None:
+        # The service sample sheet; the lablog links it into the dated folder
+        service_sheet = analysis / "samples.tsv"
+        if not service_sheet.exists():
+            shutil.copyfile(sheet, service_sheet)
+        elif read_sexes(service_sheet) != read_sexes(sheet):
+            raise GlnexusError(f"{service_sheet} already exists with other samples")
     template.mkdir()
     values = {
         "VERSION": __version__,
@@ -426,11 +509,15 @@ def setup_service(
         "CHROMOSOMES": shlex.quote(chromosomes),
         "CHUNK_MB": str(chunk_mb),
         "PADDING": str(padding),
+        "SAMPLES_TSV_LINK": "ln -sf ../samples.tsv samples.tsv\n" if sheet else "",
+        "SAMPLES_TSV_LINE": "    --samples-tsv samples.tsv \\\n" if sheet else "",
     }
     (analysis / "lablog_glnexus").write_text(
         render_template("lablog_glnexus", values), encoding="utf-8"
     )
     (template / "lablog").write_text(render_template("glnexus_lablog", values), encoding="utf-8")
+    if results_lablog:
+        _results_lablog(service_dir)
     log.info("GLnexus: %d samples, lablogs in %s", len(sample_ids), analysis)
     return template
 
@@ -445,6 +532,7 @@ def write_scripts(
     chunk_mb: int,
     padding: int,
     settings: GlnexusSettings,
+    samples_tsv: Path | None = None,
 ) -> Path:
     """`beacon glnexus scripts` (run by the lablog): chunks.bed and the Slurm scripts.
 
@@ -469,9 +557,13 @@ def write_scripts(
     fai = Path(f"{ref_fasta}.fai")
     if not fai.is_file():
         raise GlnexusError(f"Reference index not found: {fai}")
+    if samples_file is None:
+        raise GlnexusError("Missing --samples (the lablog passes ../samples_id.txt)")
 
-    chunks = make_chunks(read_fai(fai), parse_chromosomes(chromosomes), chunk_mb, padding)
+    chroms = parse_chromosomes(chromosomes)
+    chunks = make_chunks(read_fai(fai), chroms, chunk_mb, padding)
     gvcf_dir, suffix, sample_ids = find_gvcfs(input_path, samples_file)
+    sheet = check_sexes(chroms, samples_tsv, sample_ids)
     if len(sample_ids) == 1:
         log.warning("Only one gVCF: the joint VCF will have a single sample")
     notes = check_resources(settings, chunk_mb, padding, len(sample_ids), len(chunks))
@@ -482,10 +574,9 @@ def write_scripts(
     (analysis_dir / "chunks.bed").write_text(
         "".join(chunk.bed_line() for chunk in chunks), encoding="utf-8"
     )
-    (analysis_dir / "samples_id.txt").write_text(
-        "".join(f"{sample}\n" for sample in sample_ids), encoding="utf-8"
+    glnexus_config, glnexus_config_xy, config_file = _glnexus_config(
+        settings.glnexus_config, analysis_dir
     )
-    glnexus_config, config_file = _glnexus_config(settings.glnexus_config, analysis_dir)
 
     bind_paths = [analysis_dir, settings.tmp_dir, gvcf_dir]
     for sample in sample_ids:
@@ -501,11 +592,14 @@ def write_scripts(
         "GENERATED": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "MODULE_LOAD": f"module load {settings.module_load}" if settings.module_load else "",
         "ANALYSIS_DIR": str(analysis_dir),
+        "SAMPLES": shlex.quote(str(samples_file.resolve())),
+        "SAMPLES_TSV": shlex.quote(str(sheet)) if sheet else "''",
         "GVCF_DIR": shlex.quote(str(gvcf_dir)),
         "GVCF_SUFFIX": shlex.quote(suffix),
         "TMP_DIR": shlex.quote(str(settings.tmp_dir.resolve())),
         "GLNEXUS_IMAGE": shlex.quote(str(settings.glnexus_image.resolve())),
         "GLNEXUS_CONFIG": shlex.quote(glnexus_config),
+        "GLNEXUS_CONFIG_XY": shlex.quote(glnexus_config_xy),
         "BCFTOOLS_IMAGE": shlex.quote(str(settings.bcftools_image.resolve())),
         "BINDS": _bind_args(bind_paths),
         "PARTITION": settings.partition,

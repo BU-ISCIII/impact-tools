@@ -141,12 +141,15 @@ class PrepareTests(WgsFixture):
         analysis = self.prepare()
         self.assertEqual(sorted(p.name for p in analysis.iterdir()), [
             "ANALYSIS01_GLNEXUS", "ANALYSIS02_PGX", "ANALYSIS03_ANNOTATION", "lablog_annotation",
-            "lablog_glnexus", "lablog_pgx", "lablog_wgs", "samples_id.txt",
+            "lablog_glnexus", "lablog_pgx", "lablog_wgs", "samples.tsv", "samples_id.txt",
         ])
+        # DOC only holds the configuration; nothing of the samples in the service root
+        self.assertEqual([p.name for p in (self.service / "DOC").iterdir()], ["impact_tools_beacon.json"])
+        self.assertFalse((self.service / "samples_id.txt").exists())
         for name in ("ANALYSIS01_GLNEXUS", "ANALYSIS02_PGX", "ANALYSIS03_ANNOTATION"):
             self.assertEqual([p.name for p in (analysis / name).iterdir()], ["lablog"])
         self.assertEqual((analysis / "samples_id.txt").read_text(), "001\n002\n")
-        self.assertTrue((self.service / "RESULTS" / wgs.RESULTS_LABLOG).is_file())
+        self.assertEqual([p.name for p in (self.service / "RESULTS").iterdir()], [wgs.RESULTS_LABLOG])
 
         self.run_bash("lablog_wgs", analysis)
         date = wgs.read_steps(analysis)["GLNEXUS"].name[:8]
@@ -162,6 +165,11 @@ class SubmitChainTests(WgsFixture):
         self.run_bash("lablog_wgs", analysis)
         self.run_bash(wgs.SUBMIT_SCRIPT, analysis)
         steps = wgs.read_steps(analysis)
+        sheet = (analysis / "samples.tsv").read_text()
+        for step in ("GLNEXUS", "PGX"):
+            link = steps[step] / "samples.tsv"
+            self.assertEqual((link.is_symlink(), str(link.readlink())), (True, "../samples.tsv"))
+        self.assertEqual((analysis / "samples.tsv").read_text(), sheet)  # not written through the links
         names = [l.split("\t")[3] for l in (steps["GLNEXUS"] / "chunks.bed").read_text().splitlines()]
         self.assertEqual([l.split("\t")[0] for l in (steps["ANNOTATION"] / "chunks.tsv").read_text().splitlines()], names)
         calls = {line.split()[-1]: line for line in (self.root / "sbatch.log").read_text().splitlines()}

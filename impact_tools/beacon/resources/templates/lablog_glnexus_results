@@ -1,0 +1,20 @@
+# lablog_glnexus_results (impact-tools beacon glnexus)
+# Run from the service RESULTS folder: links the GLnexus outputs into a delivery folder.
+# timing_glnexus.tsv is written by _02_status_glnexus.sh once the chunks are done.
+DELIVERY_FOLDER="$(date '+%Y%m%d')_entrega01"
+
+mkdir -p "${DELIVERY_FOLDER}"/{joint_genotypes,reports}
+
+# Joint VCF per chunk (they do not overlap) and the chunk coordinates
+cd "${DELIVERY_FOLDER}/joint_genotypes"
+ln -s ../../../ANALYSIS/*_ANALYSIS01_GLNEXUS/chunks/*.vcf.gz* .
+ln -s ../../../ANALYSIS/*_ANALYSIS01_GLNEXUS/chunks.bed .
+cd -
+
+cd "${DELIVERY_FOLDER}/reports"
+ln -s ../../../ANALYSIS/*_ANALYSIS01_GLNEXUS/timing_glnexus.tsv .
+cd -
+
+# Remove broken links (outputs that were not produced)
+find "${DELIVERY_FOLDER}" -xtype l -delete
+find "${DELIVERY_FOLDER}" -type d -empty -delete

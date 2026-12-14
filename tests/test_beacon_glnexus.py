@@ -48,11 +48,13 @@ class GlnexusTests(unittest.TestCase):
     def write_scripts(self, settings=None, sinfo="16 384000\n"):
         analysis = self.service / "ANALYSIS" / "20261210_ANALYSIS01_GLNEXUS"
         analysis.mkdir(parents=True, exist_ok=True)
+        samples = analysis.parent / "samples_id.txt"
+        samples.write_text("001\n002\n")
         result = subprocess.CompletedProcess([], 0, stdout=sinfo)
         with patch.object(glnexus.shutil, "which", return_value="/usr/bin/sinfo"), \
                 patch.object(glnexus.subprocess, "run", return_value=result):
             return glnexus.write_scripts(
-                analysis_dir=analysis, input_path=self.service / "RAW", samples_file=None,
+                analysis_dir=analysis, input_path=self.service / "RAW", samples_file=samples,
                 ref_fasta=self.ref, chromosomes="chr21-chr22", chunk_mb=10, padding=5000,
                 settings=settings or self.settings(),
             )
@@ -78,6 +80,14 @@ class GlnexusTests(unittest.TestCase):
         samples.write_text("002\n999\n")
         with self.assertRaisesRegex(glnexus.GlnexusError, "999"):
             glnexus.find_gvcfs(raw, samples)
+        # chrX/chrY need the sex of every genotyped sample
+        sheet = self.service / "samples.tsv"
+        sheet.write_text("sample_id\tsex\tcountry_code\n001\tM\tES\n")
+        self.assertIsNone(glnexus.check_sexes(("chr21",), None, ["001", "002"]))
+        with self.assertRaisesRegex(glnexus.GlnexusError, "--samples-tsv"):
+            glnexus.check_sexes(("chrX",), None, ["001"])
+        with self.assertRaisesRegex(glnexus.GlnexusError, "without sex in .*: 002"):
+            glnexus.check_sexes(("chrX",), sheet, ["001", "002"])
         Path(f"{raw / '002.hard-filtered.gvcf.gz'}.tbi").unlink()
         with self.assertRaisesRegex(glnexus.GlnexusError, ".tbi missing for 002"):
             glnexus.find_gvcfs(raw)
@@ -90,9 +100,18 @@ class GlnexusTests(unittest.TestCase):
         self.assertEqual([p.name for p in template.iterdir()], ["lablog"])
         self.assertIn("beacon glnexus scripts", (template / "lablog").read_text())
         self.assertIn('mv ANALYSIS01_GLNEXUS "$(date', (template.parent / "lablog_glnexus").read_text())
+        subprocess.run(["bash", "-n", str(self.service / "RESULTS" / glnexus.RESULTS_LABLOG)], check=True)
 
         analysis = self.write_scripts()
         self.assertEqual(len((analysis / "chunks.bed").read_text().splitlines()), 10)
+        self.assertFalse((analysis / "samples_id.txt").exists())  # the sbatch reads ../samples_id.txt
+        # chrX/chrY config: the full one without the fields that depend on ploidy
+        full, xy = (analysis / "glnexus_config.yml").read_text(), (analysis / glnexus.XY_CONFIG).read_text()
+        for field in glnexus.PLOIDY_FIELDS:
+            self.assertIn(f"orig_names: [{field}]", full)
+            self.assertNotIn(f"orig_names: [{field}]", xy)
+        self.assertEqual(full.count("orig_names:") - xy.count("orig_names:"), len(glnexus.PLOIDY_FIELDS))
+        self.assertIn(f"SAMPLES={analysis.parent / 'samples_id.txt'}", (analysis / "glnexus.sbatch").read_text())
         for name in ("glnexus.sbatch", "_01_glnexus.sh", "_02_status_glnexus.sh"):
             self.assertNotIn("{{", (analysis / name).read_text())
             subprocess.run(["bash", "-n", str(analysis / name)], check=True)

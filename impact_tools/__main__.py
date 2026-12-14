@@ -1555,6 +1555,10 @@ def _glnexus_inputs(function):
         click.option("--samples", "samples_file",
                      type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
                      help="Text file with one sample ID per line: genotype only these gVCFs."),
+        click.option("--samples-tsv", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+                     default=None,
+                     help="Sample sheet (sample_id <TAB> sex M/F <TAB> ...). Needed with chrX/chrY: "
+                          "the haploid calls of males are written as N/N."),
         click.option("--ref-fasta", type=click.Path(path_type=Path, dir_okay=False), default=None,
                      help="Reference the gVCFs were called against (its .fai defines the chunks)."),
         click.option("--chromosomes", default=None,
@@ -1572,8 +1576,8 @@ def _glnexus_inputs(function):
 @_glnexus_inputs
 @_SERVICE_OPTION
 @click.pass_context
-def beacon_glnexus_prepare_cmd(ctx, input_path, samples_file, ref_fasta, chromosomes,
-                               chunk_mb, padding, service_dir) -> None:
+def beacon_glnexus_prepare_cmd(ctx, input_path, samples_file, samples_tsv, ref_fasta,
+                               chromosomes, chunk_mb, padding, service_dir) -> None:
     """Lay out the service with the GLnexus lablogs (ANALYSIS/lablog_glnexus)."""
     configure_module_logging(ctx, "beacon_glnexus")
     conf = get_config_value(ctx.obj["configuration"], "beacon.glnexus", {}) or {}
@@ -1586,6 +1590,7 @@ def beacon_glnexus_prepare_cmd(ctx, input_path, samples_file, ref_fasta, chromos
             service_dir=service_dir,
             input_path=input_path.expanduser().resolve(),
             samples_file=samples_file,
+            samples_tsv=samples_tsv,
             ref_fasta=Path(ref).expanduser(),
             chromosomes=_pick(conf, chromosomes, "chromosomes"),
             chunk_mb=int(_pick(conf, chunk_mb, "chunk_mb")),
@@ -1600,8 +1605,8 @@ def beacon_glnexus_prepare_cmd(ctx, input_path, samples_file, ref_fasta, chromos
 @beacon_glnexus_group.command("scripts")
 @_glnexus_inputs
 @click.pass_context
-def beacon_glnexus_scripts_cmd(ctx, input_path, samples_file, ref_fasta, chromosomes,
-                               chunk_mb, padding) -> None:
+def beacon_glnexus_scripts_cmd(ctx, input_path, samples_file, samples_tsv, ref_fasta,
+                               chromosomes, chunk_mb, padding) -> None:
     """Write chunks.bed and the Slurm scripts in the current dated folder (run by its lablog)."""
     configure_module_logging(ctx, "beacon_glnexus")
     conf = get_config_value(ctx.obj["configuration"], "beacon.glnexus", {}) or {}
@@ -1614,6 +1619,7 @@ def beacon_glnexus_scripts_cmd(ctx, input_path, samples_file, ref_fasta, chromos
             analysis_dir=analysis_dir,
             input_path=input_path.expanduser().resolve(),
             samples_file=samples_file,
+            samples_tsv=samples_tsv,
             ref_fasta=Path(ref).expanduser().resolve(),
             chromosomes=_pick(conf, chromosomes, "chromosomes"),
             chunk_mb=int(_pick(conf, chunk_mb, "chunk_mb")),

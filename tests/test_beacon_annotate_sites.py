@@ -154,6 +154,7 @@ class ScriptTests(AnnotateFixture):
         self.assertEqual([p.name for p in template.iterdir()], ["lablog"])
         self.assertIn("pgx=(../*_ANALYSIS02_PGX)", (template / "lablog").read_text())
         self.assertIn('mv ANALYSIS03_ANNOTATION "$(date', (service / "ANALYSIS" / "lablog_annotation").read_text())
+        subprocess.run(["bash", "-n", str(service / "RESULTS" / annotation.RESULTS_LABLOG)], check=True)
         unwritten = template.parent / "20261211_ANALYSIS02_PGX"
         unwritten.mkdir()
         (unwritten / "lablog").write_text("")
