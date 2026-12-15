@@ -1545,7 +1545,7 @@ _SERVICE_OPTION = click.option(
 
 @beacon.group("glnexus")
 def beacon_glnexus_group() -> None:
-    """Chunked GLnexus joint genotyping on Slurm (BU-ISCIII lablogs)."""
+    """GLnexus joint-genotyping of gVCFs on Slurm."""
 
 
 def _glnexus_inputs(function):
@@ -1638,7 +1638,7 @@ def beacon_glnexus_scripts_cmd(ctx, input_path, samples_file, samples_tsv, ref_f
 
 @beacon.group("pgx")
 def beacon_pgx_group() -> None:
-    """pgx_pilot v0.2.2 AF/QC and PyPGx workflows on Slurm (BU-ISCIII lablogs)."""
+    """pgx_pilot v0.2.2 AF/QC and PyPGx workflows on Slurm."""
 
 
 def _pgx_inputs(input_required: bool):
@@ -1796,7 +1796,7 @@ def beacon_annotate_scripts_cmd(ctx, input_path, kind, concat) -> None:
 
 @beacon.group("wgs")
 def beacon_wgs_group() -> None:
-    """Whole WGS chain: GLnexus -> PGx (AF/QC + PyPGx) -> SnpEff annotation (BU-ISCIII lablogs)."""
+    """WGS wrapper: GLnexus -> PGx (AF + PyPGx) -> SnpEff annotation."""
 
 
 @beacon_wgs_group.command("prepare")
@@ -2351,7 +2351,7 @@ def ingest_variants_cmd(
 
 @beacon.group("delete")
 def beacon_delete_group() -> None:
-    """Beacon deletion workflows."""
+    """Beacon delete dataset commands."""
 
 
 @beacon_delete_group.command("dataset")
